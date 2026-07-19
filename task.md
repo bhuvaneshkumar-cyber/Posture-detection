@@ -1,0 +1,7 @@
+- [x] Update configs/default.yaml (RTMPose-m, remove exercise_recognizer, remove freeze_backbone_epochs)
+- [x] Update README.md (RTMPose-m, remove CTR-GCN)
+- [x] Remove CTR-GCN and exercise_recognizer code files (models/exercise_recognizer.py, training/train_exercise.py)
+- [x] Remove exercise_recognizer references from utils/config.py, models/pipeline.py, deployment/export_onnx.py, and tests
+- [x] Update RTMPose-m references in models/pose_estimator.py
+- [x] Implement COCO dataset loader for GA-PQNet
+- [x] Update PoseGuard_Colab.ipynb to load the real dataset instead of dummy arrays

@@ -1,0 +1,190 @@
+"""
+poseguard.deployment.export_onnx
+================================
+Export PoseGuard models to ONNX format.
+
+Supports:
+  - GA-PQNet → ONNX (with dynamic batch)
+  - Full pipeline profiling
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from typing import Dict, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+logger = logging.getLogger(__name__)
+
+
+def export_gapqnet_onnx(
+    model: nn.Module,
+    output_path: str,
+    num_keypoints: int = 17,
+    node_feature_dim: int = 5,
+    opset_version: int = 13,
+    dynamic_batch: bool = True,
+) -> str:
+    """
+    Export GA-PQNet to ONNX format.
+
+    Parameters
+    ----------
+    model : GAPQNet
+        Trained GA-PQNet model.
+    output_path : str
+        Path for the output .onnx file.
+    num_keypoints : int
+        Number of skeleton keypoints.
+    node_feature_dim : int
+        Feature dimension per node.
+    opset_version : int
+        ONNX opset version (13+ recommended for full op support).
+    dynamic_batch : bool
+        Allow variable batch size.
+
+    Returns
+    -------
+    str
+        Path to the exported ONNX file.
+    """
+    model.eval()
+    device = next(model.parameters()).device
+
+    # Create dummy inputs
+    dummy_node_feats = torch.randn(1, num_keypoints, node_feature_dim, device=device)
+    dummy_adj = torch.ones(num_keypoints, num_keypoints, device=device)
+    dummy_exercise = torch.zeros(1, dtype=torch.long, device=device)
+
+    # Dynamic axes
+    dynamic_axes = {}
+    if dynamic_batch:
+        dynamic_axes = {
+            "node_features": {0: "batch"},
+            "exercise_ids": {0: "batch"},
+            "quality_score": {0: "batch"},
+            "joint_attention": {0: "batch"},
+            "aleatoric_uncertainty": {0: "batch"},
+        }
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+
+    # We need a wrapper because ONNX doesn't handle dict outputs well
+    class GAPQNetONNXWrapper(nn.Module):
+        def __init__(self, gapqnet):
+            super().__init__()
+            self.gapqnet = gapqnet
+
+        def forward(self, node_features, adj, exercise_ids):
+            out = self.gapqnet(node_features, adj, exercise_ids)
+            return (
+                out["quality_score"],
+                out["joint_attention"],
+                out["aleatoric_uncertainty"],
+            )
+
+    wrapper = GAPQNetONNXWrapper(model)
+
+    torch.onnx.export(
+        wrapper,
+        (dummy_node_feats, dummy_adj, dummy_exercise),
+        output_path,
+        input_names=["node_features", "adjacency", "exercise_ids"],
+        output_names=["quality_score", "joint_attention", "aleatoric_uncertainty"],
+        dynamic_axes=dynamic_axes,
+        opset_version=opset_version,
+        do_constant_folding=True,
+    )
+
+    logger.info("GA-PQNet exported to ONNX: %s", output_path)
+
+    # Verify
+    try:
+        import onnx
+        onnx_model = onnx.load(output_path)
+        onnx.checker.check_model(onnx_model)
+        logger.info("ONNX model verification passed.")
+    except ImportError:
+        logger.warning("onnx package not available for verification.")
+    except Exception as e:
+        logger.error("ONNX verification failed: %s", e)
+
+    return output_path
+
+
+
+
+
+def benchmark_onnx_model(
+    onnx_path: str,
+    dummy_inputs: Dict[str, np.ndarray],
+    num_warmup: int = 10,
+    num_runs: int = 100,
+    use_gpu: bool = True,
+) -> Dict[str, float]:
+    """
+    Benchmark an ONNX model's inference speed.
+
+    Parameters
+    ----------
+    onnx_path : str
+        Path to the ONNX model.
+    dummy_inputs : dict
+        Maps input name → numpy array.
+    num_warmup : int
+        Warmup iterations.
+    num_runs : int
+        Timed iterations.
+    use_gpu : bool
+        Use CUDA EP if available.
+
+    Returns
+    -------
+    dict
+        mean_ms, std_ms, fps.
+    """
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        logger.error("onnxruntime not installed.")
+        return {}
+
+    providers = (
+        ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if use_gpu
+        else ["CPUExecutionProvider"]
+    )
+    session = ort.InferenceSession(onnx_path, providers=providers)
+
+    # Warmup
+    for _ in range(num_warmup):
+        session.run(None, dummy_inputs)
+
+    # Benchmark
+    latencies = []
+    for _ in range(num_runs):
+        t0 = time.perf_counter()
+        session.run(None, dummy_inputs)
+        t1 = time.perf_counter()
+        latencies.append((t1 - t0) * 1000)
+
+    lat = np.array(latencies)
+    results = {
+        "mean_ms": float(lat.mean()),
+        "std_ms": float(lat.std()),
+        "min_ms": float(lat.min()),
+        "max_ms": float(lat.max()),
+        "p95_ms": float(np.percentile(lat, 95)),
+        "fps": float(1000.0 / lat.mean()),
+    }
+
+    logger.info(
+        "ONNX benchmark: %.2f ms (±%.2f) → %.1f FPS",
+        results["mean_ms"], results["std_ms"], results["fps"],
+    )
+    return results

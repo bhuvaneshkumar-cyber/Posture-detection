@@ -1,0 +1,88 @@
+# ============================================================
+# PoseGuard Default Configuration
+# ============================================================
+# This YAML overrides the dataclass defaults in src/utils/config.py.
+# Copy this file to create experiment-specific configs.
+
+project_name: PoseGuard
+experiment_name: exp001_baseline
+output_dir: outputs
+
+detector:
+  model_name: yolo11m.pt
+  conf_threshold: 0.5
+  iou_threshold: 0.45
+  img_size: 640
+  device: "cuda:0"
+  half: true
+
+pose_estimator:
+  model_name: rtmpose-m
+  backbone: CSPNeXt-m
+  codec: SimCC
+  input_size: [256, 192]
+  simcc_split_ratio: 2.0
+  sigma: 5.66
+  num_keypoints: 17
+  device: "cuda:0"
+  half: true
+  checkpoint: ""
+
+temporal_filter:
+  enabled: true
+  min_cutoff: 1.0
+  beta: 0.007
+  d_cutoff: 1.0
+
+
+
+gapqnet:
+  num_keypoints: 17
+  node_feature_dim: 5
+  hidden_dim: 128
+  num_heads: 4
+  num_gat_layers: 2
+  num_exercises: 10
+  exercise_embed_dim: 32
+  dropout: 0.2
+  mc_dropout_samples: 10
+  checkpoint: ""
+
+training:
+  optimizer:
+    name: AdamW
+    lr: 0.0005
+    weight_decay: 0.05
+    betas: [0.9, 0.999]
+  scheduler:
+    name: CosineAnnealingLR
+    T_max: 210
+    eta_min: 0.000001
+    warmup_epochs: 5
+    warmup_lr: 0.000001
+  epochs: 210
+  batch_size: 64
+  gradient_accumulation_steps: 2
+  mixed_precision: true
+  ema_decay: 0.9998
+  early_stopping_patience: 20
+  seed: 42
+  num_workers: 4
+  pin_memory: true
+  save_interval: 10
+  eval_interval: 5
+  log_interval: 50
+
+dataset:
+  name: posture_datasets
+  root: /content/drive/MyDrive/Posture_Datasets
+
+  num_keypoints: 17
+  skeleton_type: coco17
+
+deployment:
+  format: onnx
+  fp16: true
+  dynamic_batch: false
+  opset_version: 13
+  trt_workspace_gb: 4
