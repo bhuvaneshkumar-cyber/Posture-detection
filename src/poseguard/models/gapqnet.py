@@ -449,6 +449,7 @@ class GAPQNet(nn.Module):
         return {
             "quality_score": quality_score,
             "joint_attention": joint_attention,
+            "joint_attention_logits": joint_attn_logits,
             "aleatoric_uncertainty": aleatoric_unc,
             "gat_attention": gat_attention,
             "exercise_gate": exercise_gate,
@@ -476,31 +477,34 @@ class GAPQNet(nn.Module):
             'joint_attention' : (B, 17) — mean per-joint attention
             'exercise_gate' : (B, 17) — mean exercise gate
         """
+        was_training = self.training
         self.train()  # Enable dropout
 
         quality_samples = []
-        attention_samples = []
+        attention_logit_samples = []
         gate_samples = []
         aleatoric_samples = []
 
-        for _ in range(self.mc_dropout_samples):
-            out = self.forward(node_features, adj, exercise_ids)
-            quality_samples.append(out["quality_score"])
-            attention_samples.append(out["joint_attention"])
-            gate_samples.append(out["exercise_gate"])
-            aleatoric_samples.append(out["aleatoric_uncertainty"])
-
-        self.eval()  # Restore eval mode
+        try:
+            for _ in range(self.mc_dropout_samples):
+                out = self.forward(node_features, adj, exercise_ids)
+                quality_samples.append(out["quality_score"])
+                attention_logit_samples.append(out["joint_attention_logits"])
+                gate_samples.append(out["exercise_gate"])
+                aleatoric_samples.append(out["aleatoric_uncertainty"])
+        finally:
+            self.train(was_training)  # Restore the caller's mode
 
         # Stack and compute statistics
         quality_stack = torch.stack(quality_samples, dim=0)  # (T, B, 1)
-        attention_stack = torch.stack(attention_samples, dim=0)
+        attention_logit_stack = torch.stack(attention_logit_samples, dim=0)
         gate_stack = torch.stack(gate_samples, dim=0)
         aleatoric_stack = torch.stack(aleatoric_samples, dim=0)
 
         mean_quality = quality_stack.mean(dim=0)
-        epistemic_var = quality_stack.var(dim=0)
+        epistemic_var = quality_stack.var(dim=0, unbiased=False)
         mean_aleatoric = aleatoric_stack.mean(dim=0)
+        mean_attention_logits = attention_logit_stack.mean(dim=0)
 
         # Total uncertainty = sqrt(aleatoric + epistemic)
         total_uncertainty = torch.sqrt(mean_aleatoric + epistemic_var)
@@ -509,7 +513,7 @@ class GAPQNet(nn.Module):
             "quality_score": mean_quality,
             "quality_std": torch.sqrt(epistemic_var),
             "total_uncertainty": total_uncertainty,
-            "joint_attention": attention_stack.mean(dim=0),
+            "joint_attention": F.softmax(mean_attention_logits, dim=-1),
             "exercise_gate": gate_stack.mean(dim=0),
         }
 
@@ -588,6 +592,18 @@ class GAPQNetLoss(nn.Module):
         }
 
 
+# Indices into the 57-dim biomech vector for the two sentinel angles
+# (see biomechanics.feature_extractor docstring). These are not associated
+# with a single vertex joint, so we route them to a representative joint.
+NECK_BIOMECH_IDX = 33
+SPINE_BIOMECH_IDX = 34
+
+# Names of the two "special" angle definitions whose joint_b is a sentinel
+# (see biomechanics.angles.ANGLE_DEFINITIONS). They are not assigned to a
+# single vertex joint.
+SPECIAL_ANGLE_NAMES = frozenset({"neck_inclination", "spinal_inclination"})
+
+
 def build_node_features(
     keypoints: np.ndarray,
     biomech_features: np.ndarray,
@@ -596,10 +612,12 @@ def build_node_features(
     """
     Build per-node feature matrix for GA-PQNet.
 
-    Each node (keypoint) gets:
-      - x, y coordinates (normalised)
-      - confidence score
-      - Local biomechanical features (angles, bone lengths at that joint)
+    Each node (keypoint) gets a 7-dim feature vector:
+      - [0:3]  x, y, confidence
+      - [3]    angle at the vertex joint (NaN-safe; 0 if joint has no angle)
+      - [4]    bone length to the distal joint
+      - [5]    neck_inclination (assigned to the nose, idx 0)
+      - [6]    spinal_inclination (assigned to the left shoulder, idx 5)
 
     Parameters
     ----------
@@ -607,34 +625,52 @@ def build_node_features(
         Shape (17, 3) — [x, y, conf].
     biomech_features : np.ndarray
         Shape (57,) — full biomechanical feature vector.
+    num_keypoints : int
+        Number of skeleton nodes.
 
     Returns
     -------
     np.ndarray
-        Shape (17, F) — per-node features.
+        Shape (num_keypoints, 7) — per-node features.
     """
     # Start with coordinates and confidence
     node_feats = keypoints[:, :3].copy()  # (17, 3)
 
-    # Distribute biomechanical features to relevant joints
-    # Angles are associated with vertex joints
+    # ── Standard 3-point angles (8 of 10) ───────────────────────────
+    # Assigned to the vertex joint (joint_b) of each definition.
     from ..biomechanics.angles import ANGLE_DEFINITIONS
 
     angle_features = np.zeros((num_keypoints, 1), dtype=np.float32)
-    for idx, ad in enumerate(ANGLE_DEFINITIONS[:8]):  # Skip special angles
-        vertex = ad.joint_b
-        if vertex >= 0 and vertex < num_keypoints:
-            angle_features[vertex, 0] = biomech_features[idx]
+    standard_idx = 0
+    for ad in ANGLE_DEFINITIONS:
+        if ad.name in SPECIAL_ANGLE_NAMES:
+            continue
+        if 0 <= ad.joint_b < num_keypoints:
+            angle_features[ad.joint_b, 0] = biomech_features[standard_idx]
+        standard_idx += 1
 
-    # Bone lengths — assign to distal joint
+    # ── Bone lengths (16) ────────────────────────────────────────────
     from ..biomechanics.bones import BONE_DEFINITIONS
 
     bone_features = np.zeros((num_keypoints, 1), dtype=np.float32)
     for idx, bd in enumerate(BONE_DEFINITIONS):
-        if bd.distal < num_keypoints:
+        if 0 <= bd.distal < num_keypoints:
             bone_features[bd.distal, 0] = biomech_features[10 + idx]
 
-    # Concatenate: (17, 3+1+1) = (17, 5)
-    node_feats = np.concatenate([node_feats, angle_features, bone_features], axis=-1)
+    # ── Special angles (neck, spine) ────────────────────────────────
+    # These have sentinel joint indices in ANGLE_DEFINITIONS, so we route
+    # them to a representative row. Nose carries neck_inclination; the
+    # left shoulder (idx 5) carries spinal_inclination as a proxy for the
+    # mid-shoulder/mid-hip trunk angle.
+    special_features = np.zeros((num_keypoints, 2), dtype=np.float32)
+    if num_keypoints > 0:
+        special_features[0, 0] = biomech_features[NECK_BIOMECH_IDX]
+    if num_keypoints > 5:
+        special_features[5, 1] = biomech_features[SPINE_BIOMECH_IDX]
+
+    # Concatenate: (17, 3+1+1+2) = (17, 7)
+    node_feats = np.concatenate(
+        [node_feats, angle_features, bone_features, special_features], axis=-1
+    )
 
     return node_feats.astype(np.float32)

@@ -11,12 +11,8 @@ import pytest
 import torch
 from unittest.mock import MagicMock
 
-import sys
-import os
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-
 from poseguard.models.pipeline import PoseGuardPipeline
-from test_biomechanics import _make_standing_pose
+from tests._fixtures import make_standing_pose as _make_standing_pose
 
 
 @pytest.fixture
@@ -75,14 +71,75 @@ class TestPipeline:
         """Pipeline should process a valid frame and return metrics."""
         # Use a solid image instead of random noise
         frame = np.ones((480, 640, 3), dtype=np.uint8) * 128
-        
+
         result_frame, metrics = mock_pipeline.process_frame(frame, visualize=False)
-        
+
         assert result_frame is frame
         assert "latency_ms" in metrics
         assert "biomech_features" in metrics
         assert metrics["biomech_features"] is not None
         assert not np.any(np.isnan(metrics["biomech_features"]))
+        # New: with no reference_poses configured, the pipeline falls back to
+        # a placeholder feedback (warn + placeholder mode). Verify it.
+        assert "feedback" in metrics
+        assert metrics["feedback"] is not None
+        assert "no reference" in metrics["feedback"].overall_summary
+
+    def test_cpu_fallback_for_unavailable_cuda(self, mock_pipeline):
+        """A CUDA request should be safe on a CPU-only host."""
+        mock_pipeline.device = "cpu"
+        cpu_pipeline = PoseGuardPipeline(
+            detector=None,
+            pose_estimator=None,
+            gapqnet=None,
+            device="cuda:0",
+        )
+        assert cpu_pipeline.device == "cpu"
+
+    def test_multiple_detections_are_explicitly_collapsed(self, mock_pipeline, caplog):
+        """The pipeline should warn when selecting one of multiple people."""
+        mock_pipeline.detector.detect.return_value = [
+            {"bbox": (1, 2, 30, 40), "confidence": 0.95},
+            {"bbox": (50, 60, 90, 100), "confidence": 0.80},
+        ]
+        mock_pipeline.detector.detect_single.return_value = (999, 999, 999, 999)
+
+        with caplog.at_level("WARNING"):
+            _, metrics = mock_pipeline.process_frame(
+                np.zeros((100, 100, 3), dtype=np.uint8),
+                visualize=False,
+            )
+
+        assert metrics["bbox"] == (1, 2, 30, 40)
+        assert any("processing the highest-confidence person only" in record.message
+                   for record in caplog.records)
+
+    def test_invalid_pose_is_skipped(self, mock_pipeline):
+        """Malformed estimator output should produce a timed empty result."""
+        mock_pipeline.pose_estimator.estimate.return_value = np.zeros((5, 3))
+
+        _, metrics = mock_pipeline.process_frame(
+            np.zeros((100, 100, 3), dtype=np.uint8),
+            visualize=False,
+        )
+
+        assert metrics["keypoints"] is None
+        assert metrics["biomech_features"] is None
+        assert metrics["latency_ms"] > 0
+
+    def test_low_confidence_pose_remains_finite(self, mock_pipeline):
+        """Low-confidence keypoints should not create NaN model inputs."""
+        low_confidence_pose = _make_standing_pose()
+        low_confidence_pose[:, 2] = 0.0
+        mock_pipeline.pose_estimator.estimate.return_value = low_confidence_pose
+
+        _, metrics = mock_pipeline.process_frame(
+            np.zeros((100, 100, 3), dtype=np.uint8),
+            visualize=False,
+        )
+
+        assert metrics["biomech_features"] is not None
+        assert np.isfinite(metrics["biomech_features"]).all()
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -36,8 +37,8 @@ logger = logging.getLogger(__name__)
 
 import json
 from pathlib import Path
-from poseguard.biomechanics.feature_extractor import BiomechanicalFeatureExtractor
-from poseguard.models.gapqnet import build_node_features
+from ..biomechanics.feature_extractor import BiomechanicalFeatureExtractor
+from ..models.gapqnet import build_node_features
 
 class PostureQualityDataset(Dataset):
     """
@@ -76,8 +77,82 @@ class PostureQualityDataset(Dataset):
             "quality_score": self.quality_scores[idx],
         }
 
+def _derive_frame_bounds(keypoints: np.ndarray) -> Tuple[int, int]:
+    """Derive image-like bounds for pose coordinates without magic dimensions."""
+    visible = keypoints[:, 2] > 0
+    if not np.any(visible):
+        return 1, 1
+    x_max = float(np.max(keypoints[visible, 0]))
+    y_max = float(np.max(keypoints[visible, 1]))
+    return max(1, int(np.ceil(x_max + 1))), max(1, int(np.ceil(y_max + 1)))
+
+
+def _coerce_keypoints(frame: object, is_3d: bool = False) -> Optional[np.ndarray]:
+    """Convert a serialized pose frame to the canonical COCO-17 format."""
+    frame_arr = np.asarray(frame, dtype=np.float32)
+    if frame_arr.ndim == 1:
+        if frame_arr.size % 3 == 0:
+            frame_arr = frame_arr.reshape(-1, 3)
+        elif frame_arr.size % 2 == 0:
+            frame_arr = frame_arr.reshape(-1, 2)
+        else:
+            return None
+
+    if frame_arr.ndim != 2 or frame_arr.shape[1] not in (2, 3):
+        return None
+
+    if is_3d:
+        if frame_arr.shape[1] != 3:
+            return None
+        keypoints = np.concatenate(
+            [frame_arr[:, :2], np.ones((frame_arr.shape[0], 1), dtype=np.float32)],
+            axis=1,
+        )
+        keypoints[:, :2] -= keypoints[:, :2].min(axis=0)
+    elif frame_arr.shape[1] == 2:
+        keypoints = np.concatenate(
+            [frame_arr, np.ones((frame_arr.shape[0], 1), dtype=np.float32)],
+            axis=1,
+        )
+    else:
+        keypoints = frame_arr
+
+    if keypoints.shape[0] < 17:
+        return None
+    return keypoints[:17].astype(np.float32, copy=False)
+
+
+def _infer_labels(path: str, metadata: Optional[dict] = None) -> Tuple[int, float]:
+    """Infer exercise and quality labels from metadata, then path components."""
+    metadata = metadata or {}
+    path_lower = str(path).lower()
+
+    exercise_id = metadata.get("exercise_id")
+    if exercise_id is None:
+        exercise_id = 0
+        for token, candidate in (("squat", 1), ("push", 2), ("warmup", 3)):
+            if token in path_lower:
+                exercise_id = candidate
+                break
+
+    quality = metadata.get("quality_score")
+    if quality is None:
+        quality = 0.0 if any(
+            token in path_lower for token in ("incorrect", "wrong", "bad")
+        ) else 1.0
+
+    return int(exercise_id), float(np.clip(quality, 0.0, 1.0))
+
+
+def _seed_worker(worker_id: int) -> None:
+    """Seed Python and NumPy in each DataLoader worker."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
 def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQualityDataset:
-    """Load COCO annotations into a PostureQualityDataset by navigating directories or reading a file."""
+    """Load pose annotations into a PostureQualityDataset."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"Path not found: {path}")
         
@@ -96,8 +171,6 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
     node_features_list = []
     exercise_ids_list = []
     quality_scores_list = []
-    
-    extractor = BiomechanicalFeatureExtractor()
     
     for ann_path in json_files:
         with open(ann_path, "r") as f:
@@ -120,20 +193,28 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
                 if len(kps_flat) != 51: continue
                 
                 kps = np.array(kps_flat).reshape(17, 3)
+                extractor = BiomechanicalFeatureExtractor()
                 biomech_feats = extractor.extract(kps, img_w, img_h)
                 node_feats = build_node_features(kps, biomech_feats)
                 
                 node_features_list.append(node_feats)
-                exercise_ids_list.append(ann.get("category_id", 0))
-                quality_scores_list.append(ann.get("quality_score", 1.0))
+                ex_id, quality = _infer_labels(
+                    ann_path,
+                    {**data, **ann},
+                )
+                exercise_ids_list.append(ex_id)
+                quality_scores_list.append(quality)
                 
         # 2. Generic / Fit3D / Mendeley Formats
         else:
             frames = []
+            is_3d = False
+            file_metadata = data if isinstance(data, dict) else {}
             if isinstance(data, dict):
                 # Check known keys
                 if "joints3d_25" in data:
                     frames = data["joints3d_25"]
+                    is_3d = True
                 elif "joints" in data:
                     frames = data["joints"]
                 else:
@@ -153,41 +234,30 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
             
             if not frames:
                 continue
+
+            # A JSON file may contain one pose as (joints, coordinates) or a
+            # sequence of poses as (frames, joints, coordinates).
+            frames_array = np.asarray(frames, dtype=object)
+            if frames_array.ndim == 2 and frames_array.shape[1] in (2, 3):
+                frames = [frames]
                 
             for frame in frames:
-                frame_arr = np.array(frame)
-                
-                # Reshape to (N, 3) or (N, 2)
-                if frame_arr.size % 3 == 0:
-                    kps = frame_arr.reshape(-1, 3)
-                elif frame_arr.size % 2 == 0:
-                    # Add dummy confidence if only x,y are given
-                    kps_2d = frame_arr.reshape(-1, 2)
-                    kps = np.concatenate([kps_2d, np.ones((kps_2d.shape[0], 1))], axis=1)
-                else:
+                frame_metadata = frame if isinstance(frame, dict) else file_metadata
+                frame_values = (
+                    frame.get("keypoints", frame.get("joints", []))
+                    if isinstance(frame, dict)
+                    else frame
+                )
+                kps = _coerce_keypoints(frame_values, is_3d=is_3d)
+                if kps is None:
                     continue
                     
-                # We need exactly 17 joints for GAPQNet (or at least truncate/pad)
-                if kps.shape[0] >= 17:
-                    kps = kps[:17, :]
-                else:
-                    continue
-                    
-                # Generic image bounds for normalized 3D/2D data
-                img_w, img_h = 1000, 1000
+                img_w, img_h = _derive_frame_bounds(kps)
+                extractor = BiomechanicalFeatureExtractor()
                 biomech_feats = extractor.extract(kps, img_w, img_h)
                 node_feats = build_node_features(kps, biomech_feats)
                 
-                # Derive simple labels from filename
-                ex_id = 0
-                path_lower = ann_path.lower()
-                if "squat" in path_lower: ex_id = 1
-                elif "push" in path_lower: ex_id = 2
-                elif "warmup" in path_lower: ex_id = 3
-                
-                quality = 1.0
-                if "incorrect" in path_lower or "bad" in path_lower:
-                    quality = 0.0
+                ex_id, quality = _infer_labels(ann_path, frame_metadata)
                     
                 node_features_list.append(node_feats)
                 exercise_ids_list.append(ex_id)
@@ -238,6 +308,8 @@ def train_gapqnet(
     adj = train_dataset.adjacency.to(device)
 
     # Data loaders
+    loader_generator = torch.Generator()
+    loader_generator.manual_seed(config.seed)
     train_loader = DataLoader(
         train_dataset,
         batch_size=config.batch_size,
@@ -245,6 +317,8 @@ def train_gapqnet(
         num_workers=config.num_workers,
         pin_memory=config.pin_memory,
         drop_last=True,
+        worker_init_fn=_seed_worker,
+        generator=loader_generator,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -252,6 +326,8 @@ def train_gapqnet(
         shuffle=False,
         num_workers=config.num_workers,
         pin_memory=config.pin_memory,
+        worker_init_fn=_seed_worker,
+        generator=loader_generator,
     )
 
     # Optimizer
@@ -263,14 +339,17 @@ def train_gapqnet(
     )
 
     # Scheduler with warmup
-    # NOTE: We intentionally set `T_max` to the total number of training
-    # epochs (`config.epochs`) so the cosine annealing schedule spans the
-    # entire training run. This means any `training.scheduler.T_max` value
-    # present in YAML is informational only; the runtime schedule follows
-    # `config.epochs` to avoid accidental mismatch between epochs and T_max.
+    # T_max is taken from config.scheduler.T_max; if it exceeds the run
+    # length the cosine cycle will plateau before training ends, so we warn.
+    if config.scheduler.T_max > config.epochs:
+        logger.warning(
+            "scheduler.T_max=%d > training.epochs=%d; cosine cycle "
+            "will plateau before training ends.",
+            config.scheduler.T_max, config.epochs,
+        )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
-        T_max=config.epochs,
+        T_max=config.scheduler.T_max,
         eta_min=config.scheduler.eta_min,
     )
 

@@ -66,7 +66,7 @@ class TemporalFilterConfig:
 class GAPQNetConfig:
     """GA-PQNet (Graph-Attention Posture Quality Network) config."""
     num_keypoints: int = 17
-    node_feature_dim: int = 5  # x, y, conf, angle_feat, bone_feat
+    node_feature_dim: int = 7  # x, y, conf, angle_feat, bone_feat, neck, spine
     hidden_dim: int = 128
     num_heads: int = 4
     num_gat_layers: int = 2

@@ -38,7 +38,7 @@ temporal_filter:
 
 gapqnet:
   num_keypoints: 17
-  node_feature_dim: 5
+  node_feature_dim: 7
   hidden_dim: 128
   num_heads: 4
   num_gat_layers: 2
@@ -74,7 +74,7 @@ training:
   log_interval: 50
 
 dataset:
-  name: posture_datasets
+  name: coco
   root: /content/drive/MyDrive/Posture_Datasets
 
   num_keypoints: 17

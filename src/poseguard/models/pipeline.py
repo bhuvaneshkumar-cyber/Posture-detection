@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -84,6 +84,7 @@ class PoseGuardPipeline:
         exercise_names: Optional[List[str]] = None,
         active_exercise_id: int = 0,
         device: str = "cuda:0",
+        strict_feedback: bool = False,
     ) -> None:
         self.detector = detector
         self.pose_estimator = pose_estimator
@@ -92,7 +93,12 @@ class PoseGuardPipeline:
         self.reference_poses = reference_poses or {}
         self.exercise_names = exercise_names or []
         self.active_exercise_id = active_exercise_id
-        self.device = device
+        requested_device = torch.device(device)
+        if requested_device.type == "cuda" and not torch.cuda.is_available():
+            logger.warning("Requested device %s is unavailable; falling back to CPU.", device)
+            requested_device = torch.device("cpu")
+        self.device = str(requested_device)
+        self.strict_feedback = strict_feedback
 
         # Sub-components
         self.biomech_extractor = BiomechanicalFeatureExtractor()
@@ -101,10 +107,15 @@ class PoseGuardPipeline:
         # Adjacency matrix for GNN
         self.adj = get_adjacency_matrix()
         self.adj_tensor = torch.from_numpy(self.adj).float()
-        if torch.cuda.is_available() and "cuda" in device:
-            self.adj_tensor = self.adj_tensor.to(device)
+        self.adj_tensor = self.adj_tensor.to(self.device)
+        if isinstance(self.gapqnet, torch.nn.Module):
+            self.gapqnet = self.gapqnet.to(self.device)
 
-
+        # Latches so the missing-reference warning fires at most once per
+        # pipeline instance (instead of every frame).
+        self._warned_missing_ref: bool = False
+        self._warned_multiple_persons: bool = False
+        self._warned_invalid_pose: bool = False
 
         # FPS counter
         self._frame_times: List[float] = []
@@ -140,18 +151,30 @@ class PoseGuardPipeline:
 
         # ── 1. Human Detection ──────────────────────────────────
         if self.detector is not None:
-            # Support multiple detector interfaces for robustness in tests
-            if hasattr(self.detector, "detect_single"):
+            if hasattr(self.detector, "detect"):
+                try:
+                    dets = self.detector.detect(frame, max_persons=10)
+                except TypeError:
+                    dets = self.detector.detect(frame)
+                if dets and len(dets) > 1 and not self._warned_multiple_persons:
+                    logger.warning(
+                        "Detected %d people; processing the highest-confidence person only.",
+                        len(dets),
+                    )
+                    self._warned_multiple_persons = True
+                selected = dets[0] if dets else None
+                bbox = selected.get("bbox") if isinstance(selected, dict) else selected
+                if isinstance(selected, dict):
+                    result.detection_conf = float(selected.get("confidence", 0.0))
+            elif hasattr(self.detector, "detect_single"):
                 bbox = self.detector.detect_single(frame)
-            elif hasattr(self.detector, "detect"):
-                dets = self.detector.detect(frame)
-                bbox = dets[0] if dets else None
             else:
                 bbox = None
 
             if bbox is not None:
                 result.bbox = bbox
-                result.detection_conf = 1.0
+                if result.detection_conf == 0.0:
+                    result.detection_conf = 1.0
             else:
                 # No person detected
                 t_end = time.perf_counter()
@@ -162,9 +185,25 @@ class PoseGuardPipeline:
         # ── 2. Pose Estimation ──────────────────────────────────
         if self.pose_estimator is not None:
             raw_kps = self.pose_estimator.estimate(frame, result.bbox)
-            # Some estimators return a list (one entry per person).
-            if isinstance(raw_kps, (list, tuple)):
+            # Some estimators return one pose per detected person.
+            if isinstance(raw_kps, (list, tuple)) or (
+                isinstance(raw_kps, np.ndarray) and raw_kps.ndim == 3
+            ):
+                if len(raw_kps) > 1 and not self._warned_multiple_persons:
+                    logger.warning(
+                        "Pose estimator returned %d people; processing the first pose only.",
+                        len(raw_kps),
+                    )
+                    self._warned_multiple_persons = True
                 raw_kps = raw_kps[0] if len(raw_kps) > 0 else None
+            if raw_kps is None:
+                return self._early_result(frame, result, t_start, visualize)
+            raw_kps = np.asarray(raw_kps, dtype=np.float32)
+            if raw_kps.shape != (17, 3) or not np.isfinite(raw_kps).all():
+                if not self._warned_invalid_pose:
+                    logger.warning("Pose estimator returned an invalid COCO-17 pose; frame skipped.")
+                    self._warned_invalid_pose = True
+                return self._early_result(frame, result, t_start, visualize)
             result.keypoints = raw_kps
 
             # Smooth
@@ -174,10 +213,7 @@ class PoseGuardPipeline:
             else:
                 result.keypoints_smooth = raw_kps.copy()
         else:
-            t_end = time.perf_counter()
-            result.latency_ms = (t_end - t_start) * 1000
-            vis_frame = frame if not visualize else frame.copy()
-            return vis_frame, result.__dict__
+                return self._early_result(frame, result, t_start, visualize)
 
         kps = result.keypoints_smooth
 
@@ -188,14 +224,14 @@ class PoseGuardPipeline:
 
 
 
-        # ── 5. GA-PQNet Posture Assessment ──────────────────────
+        # ── 4. GA-PQNet Posture Assessment ──────────────────────
         if self.gapqnet is not None:
             from .gapqnet import build_node_features
             node_feats = build_node_features(kps, result.biomech_features)
             node_tensor = torch.from_numpy(node_feats).float().unsqueeze(0)
             ex_tensor = torch.tensor([max(0, result.exercise_id)], dtype=torch.long)
 
-            if "cuda" in self.device:
+            if self.device.startswith("cuda"):
                 node_tensor = node_tensor.to(self.device)
                 ex_tensor = ex_tensor.to(self.device)
 
@@ -208,7 +244,7 @@ class PoseGuardPipeline:
             result.uncertainty = float(out["total_uncertainty"][0, 0].cpu())
             result.joint_attention = out["joint_attention"][0].cpu().numpy()
 
-        # ── 6. Explainable Feedback ─────────────────────────────
+        # ── 5. Explainable Feedback ─────────────────────────────
         if result.joint_attention is not None and result.exercise_id >= 0:
             ref_kps = self.reference_poses.get(result.exercise_id)
             if ref_kps is not None:
@@ -219,6 +255,33 @@ class PoseGuardPipeline:
                     quality_score=result.quality_score,
                     uncertainty=result.uncertainty,
                     exercise_name=result.exercise_name,
+                )
+            else:
+                if self.strict_feedback:
+                    raise ValueError(
+                        f"No reference pose for exercise_id="
+                        f"{result.exercise_id} ('{result.exercise_name}'). "
+                        f"Pass reference_poses={{...}} or set "
+                        f"strict_feedback=False to allow placeholder feedback."
+                    )
+                if not self._warned_missing_ref:
+                    logger.warning(
+                        "No reference pose for exercise_id=%d; using "
+                        "placeholder feedback. Set reference_poses[exercise_id] "
+                        "to enable corrective guidance.",
+                        result.exercise_id,
+                    )
+                    self._warned_missing_ref = True
+                from ..feedback.feedback_engine import PostureFeedback
+                result.feedback = PostureFeedback(
+                    quality_score=result.quality_score,
+                    confidence=max(0.0, 1.0 - result.uncertainty),
+                    exercise_name=result.exercise_name,
+                    issues=[],
+                    overall_summary=(
+                        f"Posture scored {result.quality_score:.0%} "
+                        f"(no reference for '{result.exercise_name}')"
+                    ),
                 )
 
         # ── Timing ──────────────────────────────────────────────
@@ -233,6 +296,18 @@ class PoseGuardPipeline:
         # ── 7. Visualization ────────────────────────────────────
         vis_frame = frame if not visualize else self._render(frame, result)
 
+        return vis_frame, result.__dict__
+
+    def _early_result(
+        self,
+        frame: np.ndarray,
+        result: FrameResult,
+        t_start: float,
+        visualize: bool,
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        """Finish a frame that cannot produce a valid pose assessment."""
+        result.latency_ms = (time.perf_counter() - t_start) * 1000
+        vis_frame = frame if not visualize else frame.copy()
         return vis_frame, result.__dict__
 
     def _render(self, frame: np.ndarray, result: FrameResult) -> np.ndarray:
