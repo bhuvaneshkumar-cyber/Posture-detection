@@ -191,6 +191,8 @@ class TestGAPQNetLoss:
 
     def test_loss_decreases_with_training(self, adjacency):
         """Loss should decrease after a few optimisation steps."""
+        torch.manual_seed(0)
+
         model = GAPQNet(
             num_keypoints=17, node_feature_dim=7,
             hidden_dim=32, num_heads=2, num_gat_layers=1,

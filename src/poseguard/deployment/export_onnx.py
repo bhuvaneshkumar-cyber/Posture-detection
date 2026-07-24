@@ -13,21 +13,28 @@ from __future__ import annotations
 import logging
 import os
 import time
+import warnings
 from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 
+from ..utils.config import GAPQNetConfig
+
 logger = logging.getLogger(__name__)
+
+# Read defaults from the canonical config dataclass so they stay in sync
+# with the model definition automatically.
+_DEFAULT_CFG = GAPQNetConfig()
 
 
 def export_gapqnet_onnx(
     model: nn.Module,
     output_path: str,
-    num_keypoints: int = 17,
-    node_feature_dim: int = 5,
-    opset_version: int = 13,
+    num_keypoints: int = _DEFAULT_CFG.num_keypoints,
+    node_feature_dim: int = _DEFAULT_CFG.node_feature_dim,
+    opset_version: int = 18,
     dynamic_batch: bool = True,
 ) -> str:
     """
@@ -40,9 +47,9 @@ def export_gapqnet_onnx(
     output_path : str
         Path for the output .onnx file.
     num_keypoints : int
-        Number of skeleton keypoints.
+        Number of skeleton keypoints (default: from GAPQNetConfig).
     node_feature_dim : int
-        Feature dimension per node.
+        Feature dimension per node (default: from GAPQNetConfig).
     opset_version : int
         ONNX opset version (13+ recommended for full op support).
     dynamic_batch : bool
@@ -61,15 +68,16 @@ def export_gapqnet_onnx(
     dummy_adj = torch.ones(num_keypoints, num_keypoints, device=device)
     dummy_exercise = torch.zeros(1, dtype=torch.long, device=device)
 
-    # Dynamic axes
-    dynamic_axes = {}
+    # Use a static adjacency tensor for export compatibility with current
+    # PyTorch torch.export-based ONNX tracing.
+    wrapper_adj = dummy_adj.detach().clone()
+
+    # Dynamic shapes for the current Torch ONNX exporter.
+    dynamic_shapes = None
     if dynamic_batch:
-        dynamic_axes = {
-            "node_features": {0: "batch"},
-            "exercise_ids": {0: "batch"},
-            "quality_score": {0: "batch"},
-            "joint_attention": {0: "batch"},
-            "aleatoric_uncertainty": {0: "batch"},
+        dynamic_shapes = {
+            "node_features": {0: "node_batch"},
+            "exercise_ids": None,
         }
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
@@ -80,8 +88,8 @@ def export_gapqnet_onnx(
             super().__init__()
             self.gapqnet = gapqnet
 
-        def forward(self, node_features, adj, exercise_ids):
-            out = self.gapqnet(node_features, adj, exercise_ids)
+        def forward(self, node_features, exercise_ids):
+            out = self.gapqnet(node_features, wrapper_adj, exercise_ids)
             return (
                 out["quality_score"],
                 out["joint_attention"],
@@ -89,17 +97,25 @@ def export_gapqnet_onnx(
             )
 
     wrapper = GAPQNetONNXWrapper(model)
+    wrapper.eval()
 
-    torch.onnx.export(
-        wrapper,
-        (dummy_node_feats, dummy_adj, dummy_exercise),
-        output_path,
-        input_names=["node_features", "adjacency", "exercise_ids"],
-        output_names=["quality_score", "joint_attention", "aleatoric_uncertainty"],
-        dynamic_axes=dynamic_axes,
-        opset_version=opset_version,
-        do_constant_folding=True,
-    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*isinstance\(treespec, LeafSpec\).*",
+            category=FutureWarning,
+        )
+        torch.onnx.export(
+            wrapper,
+            (dummy_node_feats, dummy_exercise),
+            output_path,
+            input_names=["node_features", "exercise_ids"],
+            output_names=["quality_score", "joint_attention", "aleatoric_uncertainty"],
+            dynamic_shapes=dynamic_shapes,
+            opset_version=opset_version,
+            do_constant_folding=True,
+            dynamo=True,
+        )
 
     logger.info("GA-PQNet exported to ONNX: %s", output_path)
 

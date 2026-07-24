@@ -12,9 +12,11 @@ logger = logging.getLogger(__name__)
 
 def run_benchmark(model_name: str, dataset: str):
     """Run benchmark for a model on a dataset."""
-    logger.info(f"Benchmarking {model_name} on {dataset}")
-    time.sleep(1)
-    logger.info("Benchmark complete. mAP: 0.75, FPS: 250")
+    raise NotImplementedError(
+        f"Module run_benchmark is a placeholder. Benchmarking '{model_name}' on "
+        f"'{dataset}' has not been implemented yet. See implementation_plan.md "
+        f"Section 12.1 for planned metrics."
+    )
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

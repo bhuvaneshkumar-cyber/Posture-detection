@@ -13,8 +13,11 @@ logger = logging.getLogger(__name__)
 class PoseTrainer(BaseTrainer):
     """Trainer for RTMPose."""
     def train(self):
-        super().train()
-        logger.info("Training RTMPose...")
+        raise NotImplementedError(
+            "Module PoseTrainer is a placeholder. RTMPose uses pretrained weights "
+            "from the MMPose model zoo. Fine-tuning should be done via MMPose's "
+            "native training scripts, not this stub."
+        )
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

@@ -78,7 +78,8 @@ class BiomechanicalFeatureExtractor:
         keypoints : np.ndarray
             Shape (17, 3) — [x, y, confidence].
         img_width, img_height : int
-            Image dimensions for CoM normalisation.
+            Kept for compatibility with existing callers; the CoM feature is
+            normalised by torso length instead of image dimensions.
 
         Returns
         -------
@@ -116,12 +117,13 @@ class BiomechanicalFeatureExtractor:
         knee_valgus_r = compute_knee_valgus(keypoints, side="right", conf_threshold=ct)
         knee_valgus = np.array([knee_valgus_l, knee_valgus_r], dtype=np.float32)
 
-        # 8. Centre of mass (2 dims, normalised)
+        # 8. Centre of mass (2 dims, torso-relative)
         com_x, com_y = compute_center_of_mass(keypoints, self.sex, ct)
-        com = np.array(
-            [com_x / max(img_width, 1), com_y / max(img_height, 1)],
-            dtype=np.float32,
-        )
+        torso = compute_torso_length(keypoints)
+        if torso > 1e-6:
+            com = np.array([com_x / torso, com_y / torso], dtype=np.float32)
+        else:
+            com = np.array([0.0, 0.0], dtype=np.float32)
 
         # 9. Temporal consistency (1 dim)
         temporal = self._compute_temporal_consistency(keypoints)

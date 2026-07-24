@@ -14,7 +14,13 @@ class BaseTrainer:
         self.config = config
         
     def train(self):
-        logger.info("Starting training loop...")
-        
+        raise NotImplementedError(
+            "Module BaseTrainer is a placeholder. The real training loop is in "
+            "poseguard.training.train_gapqnet.train_gapqnet()."
+        )
+
     def validate(self):
-        logger.info("Starting validation loop...")
+        raise NotImplementedError(
+            "Module BaseTrainer is a placeholder. The real validation loop is in "
+            "poseguard.training.train_gapqnet._validate_gapqnet()."
+        )
