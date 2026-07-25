@@ -1,0 +1,65 @@
+# ============================================================
+# PoseGuard CI — Lint + Smoke Tests
+# ============================================================
+# Runs on push/PR to main. Does NOT install GPU-only packages
+# (mmcv, mmdet, mmpose, ultralytics, onnxruntime-gpu) since CI
+# runners are CPU-only. Tests are designed to run without them.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # Install CPU-only torch to keep CI fast and small
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          # Install the package in editable mode (skips mmpose/deploy extras)
+          pip install -e ".[dev]"
+
+      - name: Verify critical imports
+        run: |
+          python -c "
+          from poseguard.models.gapqnet import GAPQNet, build_node_features
+          from poseguard.biomechanics.feature_extractor import BiomechanicalFeatureExtractor
+          from poseguard.data_conversion.skeleton_mapper import get_adjacency_matrix
+          from poseguard.utils.config import PoseGuardConfig, GAPQNetConfig, load_config
+          from poseguard.feedback.feedback_engine import FeedbackEngine
+          from poseguard.utils.checkpoint import ModelEMA, EarlyStopping
+          from poseguard.deployment.export_onnx import export_gapqnet_onnx
+          print('All critical imports OK')
+          "
+
+      - name: Verify config consistency
+        run: |
+          python -c "
+          from poseguard.utils.config import GAPQNetConfig
+          cfg = GAPQNetConfig()
+          assert cfg.node_feature_dim == 7, f'Expected 7, got {cfg.node_feature_dim}'
+          assert cfg.num_keypoints == 17, f'Expected 17, got {cfg.num_keypoints}'
+          print(f'GAPQNetConfig: node_feature_dim={cfg.node_feature_dim}, num_keypoints={cfg.num_keypoints}')
+          "
+
+      - name: Run tests
+        run: |
+          pytest tests/ -v --tb=short -x

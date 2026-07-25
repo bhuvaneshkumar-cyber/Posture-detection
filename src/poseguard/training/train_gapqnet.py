@@ -122,8 +122,25 @@ def _coerce_keypoints(frame: object, is_3d: bool = False) -> Optional[np.ndarray
     return keypoints[:17].astype(np.float32, copy=False)
 
 
-def _infer_labels(path: str, metadata: Optional[dict] = None) -> Tuple[int, float]:
-    """Infer exercise and quality labels from metadata, then path components."""
+def _infer_labels(path: str, metadata: Optional[dict] = None) -> Tuple[int, Optional[float]]:
+    """
+    Infer exercise and quality labels from metadata, then path components.
+
+    Quality is returned as ``Optional[float]``: ``None`` means "no ground
+    truth quality label is available for this sample". Fit3D annotations
+    (mocap exercise data with no posture-correctness ground truth) will
+    always hit this path, since they have neither an explicit
+    ``quality_score`` in their metadata nor a "correct"/"incorrect" token
+    in their file path.
+
+    IMPORTANT: this function used to silently default unlabeled samples to
+    quality=1.0, which meant every Fit3D frame was fabricated as "perfect
+    posture" -- a real bug caught in the audit session, since the model
+    was then trained to believe *all* Fit3D poses (good, bad, or anything
+    in between) deserve the maximum quality score. Callers MUST treat a
+    ``None`` return as "exclude this sample from the quality regression
+    loss" rather than coercing it to a number.
+    """
     metadata = metadata or {}
     path_lower = str(path).lower()
 
@@ -137,9 +154,14 @@ def _infer_labels(path: str, metadata: Optional[dict] = None) -> Tuple[int, floa
 
     quality = metadata.get("quality_score")
     if quality is None:
-        quality = 0.0 if any(
-            token in path_lower for token in ("incorrect", "wrong", "bad")
-        ) else 1.0
+        if any(token in path_lower for token in ("incorrect", "wrong", "bad")):
+            quality = 0.0
+        elif any(token in path_lower for token in ("correct", "right", "good")):
+            quality = 1.0
+        else:
+            # No explicit label and no correctness token in the path --
+            # do NOT guess. Signal "unlabeled" to the caller.
+            return int(exercise_id), None
 
     return int(exercise_id), float(np.clip(quality, 0.0, 1.0))
 
@@ -171,6 +193,7 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
     node_features_list = []
     exercise_ids_list = []
     quality_scores_list = []
+    num_unlabeled_skipped = 0
     
     for ann_path in json_files:
         with open(ann_path, "r") as f:
@@ -197,11 +220,19 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
                 biomech_feats = extractor.extract(kps, img_w, img_h)
                 node_feats = build_node_features(kps, biomech_feats)
                 
-                node_features_list.append(node_feats)
                 ex_id, quality = _infer_labels(
                     ann_path,
                     {**data, **ann},
                 )
+                if quality is None:
+                    # No ground-truth quality label for this sample (e.g.
+                    # a Fit3D-derived COCO file with no quality_score and
+                    # no correct/incorrect token in its path). Skip it
+                    # rather than fabricating a label -- see _infer_labels.
+                    num_unlabeled_skipped += 1
+                    continue
+
+                node_features_list.append(node_feats)
                 exercise_ids_list.append(ex_id)
                 quality_scores_list.append(quality)
                 
@@ -258,11 +289,26 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
                 node_feats = build_node_features(kps, biomech_feats)
                 
                 ex_id, quality = _infer_labels(ann_path, frame_metadata)
-                    
+                if quality is None:
+                    # Same rule as the COCO-format branch above: no
+                    # fabricated labels. This is the branch Fit3D's
+                    # "joints3d_25"/"joints" JSON normally lands in.
+                    num_unlabeled_skipped += 1
+                    continue
+
                 node_features_list.append(node_feats)
                 exercise_ids_list.append(ex_id)
                 quality_scores_list.append(quality)
-                
+
+    if num_unlabeled_skipped:
+        logger.warning(
+            "Skipped %d sample(s) with no quality ground truth (no "
+            "quality_score in metadata and no correct/incorrect token in "
+            "the file path). These were excluded from GA-PQNet's quality "
+            "regression loss rather than being labeled quality=1.0.",
+            num_unlabeled_skipped,
+        )
+
     if not node_features_list:
         raise ValueError(f"No valid annotations found in {path}")
         

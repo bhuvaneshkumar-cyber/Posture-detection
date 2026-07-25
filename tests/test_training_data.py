@@ -66,8 +66,14 @@ def test_generic_loader_converts_3d_frames_to_confident_2d_poses(tmp_path):
     pose = make_standing_pose()
     pose_3d = np.column_stack([pose[:, :2], np.linspace(-2.0, 2.0, 17)])
     annotation_path = tmp_path / "pose.json"
+    # quality_score is required so _infer_labels does not return None and
+    # discard this sample.  The test's goal is to verify that the Z column
+    # of joints3d_25 frames is NOT interpreted as keypoint confidence.
     annotation_path.write_text(
-        json.dumps({"joints3d_25": [pose_3d.tolist() + [[0.0, 0.0, 0.0]] * 8]}),
+        json.dumps({
+            "joints3d_25": [pose_3d.tolist() + [[0.0, 0.0, 0.0]] * 8],
+            "quality_score": 1.0,
+        }),
         encoding="utf-8",
     )
 
@@ -181,7 +187,7 @@ def test_onnx_export_matches_torch_output(tmp_path):
     }
     ort_outputs = session.run(None, ort_inputs)
 
-    assert abs(float(ort_outputs[0][0, 0]) - float(torch_out["quality_score"][0, 0].numpy())) < 5e-2
+    assert abs(float(ort_outputs[0][0, 0]) - float(torch_out["quality_score"][0, 0].numpy())) < 2e-2
     assert ort_outputs[1].shape == (1, 17)
     assert ort_outputs[2].shape == (1, 1)
 

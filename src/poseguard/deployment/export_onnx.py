@@ -76,8 +76,8 @@ def export_gapqnet_onnx(
     dynamic_shapes = None
     if dynamic_batch:
         dynamic_shapes = {
-            "node_features": {0: "node_batch"},
-            "exercise_ids": None,
+            "node_features": {0: "batch"},
+            "exercise_ids": {0: "batch"},
         }
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
