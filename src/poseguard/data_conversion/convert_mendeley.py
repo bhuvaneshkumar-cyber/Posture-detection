@@ -237,3 +237,92 @@ def convert_mendeley_yoga(
 
     logger.info("Stats: %s", stats)
     return stats
+
+
+def merge_quality_labels_into_coco(output_dir: str) -> str:
+    """
+    Merge ``quality_labels.json`` into ``annotations.json``, producing
+    ``annotations_with_quality.json`` with ``quality_score`` and
+    ``exercise_id`` embedded directly in each annotation record.
+
+    Why this exists
+    ----------------
+    ``convert_mendeley_yoga`` writes the real correct/incorrect labels to
+    a *separate* file (``quality_labels.json``) instead of embedding them
+    in the COCO annotations. Downstream,
+    ``poseguard.training.train_gapqnet.load_gapqnet_data_from_path`` only
+    ever reads ``annotations.json`` directly (a COCO-shaped file), and its
+    label inference (``_infer_labels``) falls back to guessing quality
+    from tokens like "wrong"/"incorrect" in the *file path* when no
+    ``quality_score`` key is present in the record. Since the file path
+    here is always something like ``.../annotations.json`` -- it never
+    contains a per-image correctness token -- every single Mendeley
+    sample was silently treated as unlabeled and skipped. In other words:
+    the real ground-truth labels Mendeley provides were never actually
+    reaching the model. This function bridges that gap by writing them
+    into the annotation records themselves, where ``_infer_labels`` reads
+    ``metadata.get("quality_score")`` directly.
+
+    It also embeds ``exercise_id`` (the Mendeley ``asana_id``) per
+    annotation, since ``_infer_labels``'s path-token fallback for exercise
+    id only recognizes gym-exercise tokens ("squat", "push", "warmup")
+    that never appear in yoga asana paths -- so without this, every
+    Mendeley sample would collapse to the same default exercise_id=0 and
+    lose per-asana conditioning entirely.
+
+    Parameters
+    ----------
+    output_dir : str
+        Directory containing ``annotations.json`` and
+        ``quality_labels.json``, as produced by ``convert_mendeley_yoga``.
+
+    Returns
+    -------
+    str
+        Path to the merged ``annotations_with_quality.json`` file. Point
+        ``load_gapqnet_data_from_path`` at this file (or a directory
+        containing it) to actually use Mendeley's quality ground truth.
+    """
+    coco_path = os.path.join(output_dir, "annotations.json")
+    quality_path = os.path.join(output_dir, "quality_labels.json")
+
+    if not os.path.exists(coco_path):
+        raise FileNotFoundError(f"Missing COCO annotations: {coco_path}")
+    if not os.path.exists(quality_path):
+        raise FileNotFoundError(f"Missing quality labels: {quality_path}")
+
+    with open(coco_path, "r") as f:
+        coco_data = json.load(f)
+    with open(quality_path, "r") as f:
+        quality_labels = json.load(f)
+
+    quality_by_image: Dict[int, dict] = {
+        entry["image_id"]: entry for entry in quality_labels
+    }
+
+    num_merged = 0
+    num_missing = 0
+    for ann in coco_data.get("annotations", []):
+        quality_entry = quality_by_image.get(ann["image_id"])
+        if quality_entry is None:
+            num_missing += 1
+            continue
+        ann["quality_score"] = quality_entry["quality_score"]
+        ann["exercise_id"] = quality_entry["asana_id"]
+        num_merged += 1
+
+    if num_missing:
+        logger.warning(
+            "%d annotation(s) had no matching quality label and were left "
+            "unlabeled (will be skipped by _infer_labels).",
+            num_missing,
+        )
+
+    merged_path = os.path.join(output_dir, "annotations_with_quality.json")
+    with open(merged_path, "w") as f:
+        json.dump(coco_data, f)
+    logger.info(
+        "Merged quality labels into %d/%d annotations -> %s",
+        num_merged, num_merged + num_missing, merged_path,
+    )
+    return merged_path

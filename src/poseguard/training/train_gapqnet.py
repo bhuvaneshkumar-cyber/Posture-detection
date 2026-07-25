@@ -320,6 +320,61 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
     )
 
 
+def split_train_val(
+    dataset: PostureQualityDataset,
+    val_fraction: float = 0.15,
+    seed: int = 42,
+) -> Tuple[PostureQualityDataset, PostureQualityDataset]:
+    """
+    Split one PostureQualityDataset into disjoint train/val subsets by a
+    seeded, shuffled sample index.
+
+    This exists because the Colab notebook used to build `train_ds` and
+    `val_ds` from the *same* annotation path (`val_ann_path =
+    train_ann_path`), meaning validation was silently just re-measuring
+    training performance with zero held-out signal. Loading everything
+    once via `load_gapqnet_data_from_path` and splitting *here*, at the
+    sample level, guarantees the two sets never overlap regardless of how
+    many source files were merged in.
+    """
+    n = len(dataset)
+    if n < 2:
+        raise ValueError(
+            f"Dataset has only {n} sample(s); need at least 2 to form a "
+            "train/val split."
+        )
+
+    rng = np.random.RandomState(seed)
+    shuffled = rng.permutation(n)
+    n_val = max(1, int(round(n * val_fraction)))
+    if n_val >= n:
+        n_val = n - 1  # always leave at least 1 training sample
+    val_idx = shuffled[:n_val]
+    train_idx = shuffled[n_val:]
+
+    node_features = dataset.node_features.numpy()
+    exercise_ids = dataset.exercise_ids.numpy()
+    # quality_scores is stored as (N, 1); flatten back to (N,)
+    quality_scores = dataset.quality_scores.numpy().reshape(-1)
+    adjacency = dataset.adjacency.numpy()
+
+    def _subset(idx: np.ndarray) -> PostureQualityDataset:
+        return PostureQualityDataset(
+            node_features=node_features[idx].copy(),
+            exercise_ids=exercise_ids[idx].copy(),
+            quality_scores=quality_scores[idx].copy(),
+            adjacency=adjacency.copy(),
+        )
+
+    train_subset = _subset(train_idx)
+    val_subset = _subset(val_idx)
+    logger.info(
+        "split_train_val: %d total -> %d train / %d val (val_fraction=%.2f, seed=%d)",
+        n, len(train_subset), len(val_subset), val_fraction, seed,
+    )
+    return train_subset, val_subset
+
+
 def train_gapqnet(
     model: GAPQNet,
     train_dataset: PostureQualityDataset,
