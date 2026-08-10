@@ -67,7 +67,7 @@ We use RTMPose-m for its excellent balance of speed and accuracy, easily sustain
 - **Conditioning**: Exercise-specific gating mechanism.
 - **Output**: Quality score (0-1), joint attention map, uncertainty.
 
-## 📊 Datasets
+## Datasets
 
 PoseGuard supports multiple datasets out-of-the-box:
 - **COCO-17**: For pre-training and basic pose estimation.
@@ -76,6 +76,6 @@ PoseGuard supports multiple datasets out-of-the-box:
 
 Use the scripts in `src/data_conversion/` to prepare these datasets.
 
-## 📝 License
+## License
 
 This project is licensed under the MIT License - see the LICENSE file for details.
