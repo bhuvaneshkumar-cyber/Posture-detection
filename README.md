@@ -1,10 +1,10 @@
-# PoseGuard 🧘‍♀️🤖
+# PoseGuard
 
 **Real-Time Posture Monitoring and Correction for Yoga and Other Fitness Activities**
 
 PoseGuard is a comprehensive, real-time AI system for human pose estimation, biomechanical analysis, exercise recognition, and explainable posture correction. It is designed to be scientifically rigorous, computationally efficient (runs at 30+ FPS on a Tesla T4 GPU), and suitable for research publication.
 
-## 🌟 Key Features
+## Key Features
 
 1. **Robust Pose Pipeline**: YOLO11-m for human detection coupled with RTMPose-m (SimCC decoding) for sub-pixel precision keypoint estimation.
 2. **Biomechanical Engine**: Computes 57-dimensional features including joint angles, bone lengths, limb symmetry, alignment, and center of mass using anthropometric standards (de Leva, 1996).
@@ -32,7 +32,7 @@ PoseGuard/
 └── setup.py                  # Package installation
 ```
 
-## 🚀 Quick Start (Google Colab)
+## Quick Start (Google Colab)
 
 The easiest way to run PoseGuard is via Google Colab, taking advantage of the free T4 GPU.
 
@@ -40,7 +40,7 @@ The easiest way to run PoseGuard is via Google Colab, taking advantage of the fr
 2. Open the provided `PoseGuard_Colab.ipynb` notebook.
 3. Run the cells to install dependencies, download datasets, and start training.
 
-## 🛠️ Local Installation
+## Local Installation
 
 ```bash
 # Clone the repository
@@ -56,7 +56,7 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-## 🧠 Model Architecture
+## Model Architecture
 
 ### 1. Pose Estimation (RTMPose)
 We use RTMPose-m for its excellent balance of speed and accuracy, easily sustaining 30+ FPS on a T4. The SimCC decoding treats coordinate prediction as a classification task, eliminating the need for expensive heatmap deconvolution.
