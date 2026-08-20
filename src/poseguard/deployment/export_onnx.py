@@ -51,7 +51,8 @@ def export_gapqnet_onnx(
     node_feature_dim : int
         Feature dimension per node (default: from GAPQNetConfig).
     opset_version : int
-        ONNX opset version (13+ recommended for full op support).
+        ONNX opset version (17+ required -- LayerNorm is only natively
+        exported from opset 17; the dynamo exporter defaults to 18).
     dynamic_batch : bool
         Allow variable batch size.
 
@@ -72,14 +73,6 @@ def export_gapqnet_onnx(
     # PyTorch torch.export-based ONNX tracing.
     wrapper_adj = dummy_adj.detach().clone()
 
-    # Dynamic shapes for the current Torch ONNX exporter.
-    dynamic_shapes = None
-    if dynamic_batch:
-        dynamic_shapes = {
-            "node_features": {0: "batch"},
-            "exercise_ids": {0: "batch"},
-        }
-
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
     # We need a wrapper because ONNX doesn't handle dict outputs well
@@ -99,23 +92,61 @@ def export_gapqnet_onnx(
     wrapper = GAPQNetONNXWrapper(model)
     wrapper.eval()
 
+    # Detect PyTorch version to choose the right ONNX export API.
+    # The `dynamo=True` / `dynamic_shapes` API was introduced in
+    # PyTorch 2.6.  The notebook pins torch 2.1.0 for mmcv wheel
+    # compatibility, so we must fall back to the legacy TorchScript-
+    # based export (using `dynamic_axes`) on older versions.
+    _torch_version = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    _use_dynamo = _torch_version >= (2, 6)
+
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
             message=r".*isinstance\(treespec, LeafSpec\).*",
             category=FutureWarning,
         )
-        torch.onnx.export(
-            wrapper,
-            (dummy_node_feats, dummy_exercise),
-            output_path,
-            input_names=["node_features", "exercise_ids"],
-            output_names=["quality_score", "joint_attention", "aleatoric_uncertainty"],
-            dynamic_shapes=dynamic_shapes,
-            opset_version=opset_version,
-            do_constant_folding=True,
-            dynamo=True,
-        )
+
+        if _use_dynamo:
+            # PyTorch >= 2.6: use the dynamo-based ONNX exporter
+            dynamic_shapes = None
+            if dynamic_batch:
+                dynamic_shapes = {
+                    "node_features": {0: "batch"},
+                    "exercise_ids": {0: "batch"},
+                }
+            torch.onnx.export(
+                wrapper,
+                (dummy_node_feats, dummy_exercise),
+                output_path,
+                input_names=["node_features", "exercise_ids"],
+                output_names=["quality_score", "joint_attention", "aleatoric_uncertainty"],
+                dynamic_shapes=dynamic_shapes,
+                opset_version=opset_version,
+                do_constant_folding=True,
+                dynamo=True,
+            )
+        else:
+            # PyTorch < 2.6: use the legacy TorchScript-based exporter
+            dynamic_axes = None
+            if dynamic_batch:
+                dynamic_axes = {
+                    "node_features": {0: "batch"},
+                    "exercise_ids": {0: "batch"},
+                    "quality_score": {0: "batch"},
+                    "joint_attention": {0: "batch"},
+                    "aleatoric_uncertainty": {0: "batch"},
+                }
+            torch.onnx.export(
+                wrapper,
+                (dummy_node_feats, dummy_exercise),
+                output_path,
+                input_names=["node_features", "exercise_ids"],
+                output_names=["quality_score", "joint_attention", "aleatoric_uncertainty"],
+                dynamic_axes=dynamic_axes,
+                opset_version=opset_version,
+                do_constant_folding=True,
+            )
 
     logger.info("GA-PQNet exported to ONNX: %s", output_path)
 

@@ -84,5 +84,5 @@ deployment:
   format: onnx
   fp16: true
   dynamic_batch: false
-  opset_version: 13
+  opset_version: 18
   trt_workspace_gb: 4

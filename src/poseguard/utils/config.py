@@ -132,7 +132,10 @@ class DeploymentConfig:
     format: str = "onnx"  # onnx | tensorrt | torchscript
     fp16: bool = True
     dynamic_batch: bool = False
-    opset_version: int = 13
+    # LayerNorm is only natively exported from opset 17 (the dynamo ONNX
+    # exporter emits LayerNormalization, which has no opset-13 equivalent),
+    # so 13 would be silently bumped to 18 -- keep the config in sync.
+    opset_version: int = 18
     trt_workspace_gb: int = 4
 
 
