@@ -213,7 +213,7 @@ class PoseGuardPipeline:
             else:
                 result.keypoints_smooth = raw_kps.copy()
         else:
-                return self._early_result(frame, result, t_start, visualize)
+            return self._early_result(frame, result, t_start, visualize)
 
         kps = result.keypoints_smooth
 

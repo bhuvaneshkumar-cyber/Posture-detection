@@ -11,27 +11,27 @@ import math
 import numpy as np
 import pytest
 
-from tests._fixtures import make_standing_pose as _make_standing_pose
+from ._fixtures import make_standing_pose as _make_standing_pose
 
-from biomechanics.angles import (
+from poseguard.biomechanics.angles import (
     compute_angle_3points,
     compute_signed_angle_2d,
     compute_all_joint_angles,
     compute_angle_vector,
 )
-from biomechanics.bones import (
+from poseguard.biomechanics.bones import (
     compute_bone_vectors,
     compute_bone_lengths,
     compute_torso_length,
 )
-from biomechanics.symmetry import (
+from poseguard.biomechanics.symmetry import (
     compute_limb_symmetry,
     compute_hip_alignment,
     compute_shoulder_alignment,
     compute_knee_valgus,
 )
-from biomechanics.center_of_mass import compute_center_of_mass
-from biomechanics.feature_extractor import BiomechanicalFeatureExtractor
+from poseguard.biomechanics.center_of_mass import compute_center_of_mass
+from poseguard.biomechanics.feature_extractor import BiomechanicalFeatureExtractor
 
 
 class TestAngleComputation:

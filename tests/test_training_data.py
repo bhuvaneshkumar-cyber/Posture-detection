@@ -17,7 +17,7 @@ from poseguard.training.train_gapqnet import load_gapqnet_data_from_path
 from poseguard.deployment.export_onnx import export_gapqnet_onnx
 from poseguard.models.gapqnet import GAPQNet, build_node_features
 
-from tests._fixtures import make_standing_pose
+from ._fixtures import make_standing_pose
 
 
 def test_biomechanical_features_are_scale_stable():

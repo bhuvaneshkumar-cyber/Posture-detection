@@ -9,10 +9,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from poseguard.models.pipeline import PoseGuardPipeline
-from tests._fixtures import make_standing_pose as _make_standing_pose
+from ._fixtures import make_standing_pose as _make_standing_pose
 
 
 @pytest.fixture
@@ -85,7 +85,8 @@ class TestPipeline:
         assert metrics["feedback"] is not None
         assert "no reference" in metrics["feedback"].overall_summary
 
-    def test_cpu_fallback_for_unavailable_cuda(self, mock_pipeline):
+    @patch("torch.cuda.is_available", return_value=False)
+    def test_cpu_fallback_for_unavailable_cuda(self, mock_cuda, mock_pipeline):
         """A CUDA request should be safe on a CPU-only host."""
         mock_pipeline.device = "cpu"
         cpu_pipeline = PoseGuardPipeline(

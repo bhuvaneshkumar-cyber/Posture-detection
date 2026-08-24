@@ -113,7 +113,9 @@ def compute_hip_alignment(
     r_hip = keypoints[12, :2]
 
     dx = r_hip[0] - l_hip[0]
-    dy = r_hip[1] - l_hip[1]
+    # In image coords, y increases downwards. When right hip is physically higher
+    # (smaller y), dy = l_hip[1] - r_hip[1] > 0, producing a positive tilt angle.
+    dy = l_hip[1] - r_hip[1]
 
     return float(np.degrees(np.arctan2(dy, dx)))
 
@@ -139,7 +141,9 @@ def compute_shoulder_alignment(
     r_shoulder = keypoints[6, :2]
 
     dx = r_shoulder[0] - l_shoulder[0]
-    dy = r_shoulder[1] - l_shoulder[1]
+    # In image coords, y increases downwards. When right shoulder is physically higher
+    # (smaller y), dy = l_shoulder[1] - r_shoulder[1] > 0, producing a positive tilt angle.
+    dy = l_shoulder[1] - r_shoulder[1]
 
     return float(np.degrees(np.arctan2(dy, dx)))
 

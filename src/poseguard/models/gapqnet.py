@@ -314,7 +314,7 @@ class GAPQNet(nn.Module):
     def __init__(
         self,
         num_keypoints: int = 17,
-        node_feature_dim: int = 5,
+        node_feature_dim: int = 7,
         hidden_dim: int = 128,
         num_heads: int = 4,
         num_gat_layers: int = 2,

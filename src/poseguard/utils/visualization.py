@@ -175,7 +175,7 @@ def draw_angle(
     # Draw arc indicator
     cv2.ellipse(
         canvas, vertex, (radius, radius),
-        0, -angle_deg / 2, angle_deg / 2,
+        0, 0, angle_deg,
         color, 2, cv2.LINE_AA,
     )
 

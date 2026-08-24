@@ -55,6 +55,7 @@ class OneEuroFilter1D:
         self.d_cutoff = d_cutoff
 
         self._x_prev: Optional[float] = None
+        self._raw_x_prev: Optional[float] = None
         self._dx_prev: float = 0.0
         self._t_prev: Optional[float] = None
 
@@ -77,6 +78,7 @@ class OneEuroFilter1D:
         if self._t_prev is None:
             # First sample — no filtering possible
             self._x_prev = x
+            self._raw_x_prev = x
             self._dx_prev = 0.0
             self._t_prev = t
             return x
@@ -85,9 +87,9 @@ class OneEuroFilter1D:
         if dt <= 0:
             dt = 1e-6  # Guard against zero/negative dt
 
-        # Derivative estimation (low-pass filtered)
+        # Derivative estimation using raw signal to eliminate double lag
         alpha_d = self._smoothing_factor(dt, self.d_cutoff)
-        dx = (x - self._x_prev) / dt
+        dx = (x - self._raw_x_prev) / dt
         dx_hat = alpha_d * dx + (1.0 - alpha_d) * self._dx_prev
 
         # Adaptive cutoff based on speed
@@ -98,6 +100,7 @@ class OneEuroFilter1D:
         x_hat = alpha * x + (1.0 - alpha) * self._x_prev
 
         # Update state
+        self._raw_x_prev = x
         self._x_prev = x_hat
         self._dx_prev = dx_hat
         self._t_prev = t
@@ -113,6 +116,7 @@ class OneEuroFilter1D:
     def reset(self) -> None:
         """Reset filter state (e.g. when a new person is detected)."""
         self._x_prev = None
+        self._raw_x_prev = None
         self._dx_prev = 0.0
         self._t_prev = None
 
@@ -182,7 +186,7 @@ class OneEuroFilterND:
         """
         result = keypoints.copy()
 
-        for i in range(self.num_points):
+        for i in range(min(self.num_points, keypoints.shape[0])):
             # Skip low-confidence joints
             if confidence_mask is not None and confidence_mask[i] < conf_threshold:
                 continue
@@ -226,6 +230,7 @@ class KeypointSmoother:
         beta: float = 0.007,
         d_cutoff: float = 1.0,
         num_keypoints: int = 17,
+        fps: float = 30.0,
     ) -> None:
         self.filter = OneEuroFilterND(
             num_points=num_keypoints,
@@ -234,12 +239,13 @@ class KeypointSmoother:
             beta=beta,
             d_cutoff=d_cutoff,
         )
+        self.fps = fps
         self._frame_count = 0
 
     def smooth(
         self,
         keypoints: np.ndarray,
-        fps: float = 30.0,
+        fps: Optional[float] = None,
     ) -> np.ndarray:
         """
         Smooth keypoints for the current frame.
@@ -248,15 +254,16 @@ class KeypointSmoother:
         ----------
         keypoints : np.ndarray
             Shape (17, 3) — [x, y, confidence].
-        fps : float
-            Video frame rate (used to compute timestamps).
+        fps : float, optional
+            Video frame rate (used to compute timestamps). Defaults to self.fps.
 
         Returns
         -------
         np.ndarray
             Smoothed keypoints (17, 3).
         """
-        timestamp = self._frame_count / max(fps, 1.0)
+        effective_fps = fps if fps is not None else self.fps
+        timestamp = self._frame_count / max(effective_fps, 1.0)
         self._frame_count += 1
 
         smoothed = self.filter(

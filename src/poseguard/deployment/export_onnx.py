@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 import warnings
 from typing import Dict, Optional, Tuple
@@ -77,19 +78,20 @@ def export_gapqnet_onnx(
 
     # We need a wrapper because ONNX doesn't handle dict outputs well
     class GAPQNetONNXWrapper(nn.Module):
-        def __init__(self, gapqnet):
+        def __init__(self, gapqnet, adj_tensor):
             super().__init__()
             self.gapqnet = gapqnet
+            self.register_buffer("wrapper_adj", adj_tensor)
 
         def forward(self, node_features, exercise_ids):
-            out = self.gapqnet(node_features, wrapper_adj, exercise_ids)
+            out = self.gapqnet(node_features, self.wrapper_adj, exercise_ids)
             return (
                 out["quality_score"],
                 out["joint_attention"],
                 out["aleatoric_uncertainty"],
             )
 
-    wrapper = GAPQNetONNXWrapper(model)
+    wrapper = GAPQNetONNXWrapper(model, wrapper_adj)
     wrapper.eval()
 
     # Detect PyTorch version to choose the right ONNX export API.
@@ -97,7 +99,8 @@ def export_gapqnet_onnx(
     # PyTorch 2.6.  The notebook pins torch 2.1.0 for mmcv wheel
     # compatibility, so we must fall back to the legacy TorchScript-
     # based export (using `dynamic_axes`) on older versions.
-    _torch_version = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    _match = re.match(r"^(\d+)\.(\d+)", torch.__version__)
+    _torch_version = (int(_match.group(1)), int(_match.group(2))) if _match else (2, 0)
     _use_dynamo = _torch_version >= (2, 6)
 
     with warnings.catch_warnings():

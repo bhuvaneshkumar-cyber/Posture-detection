@@ -202,6 +202,8 @@ def convert_mendeley_yoga(
                     "bbox": bbox,
                     "area": bbox[2] * bbox[3],
                     "iscrowd": 0,
+                    "exercise_id": ASANA_TO_ID[asana_name],
+                    "quality_score": 1.0 if is_correct else 0.0,
                 })
 
                 # Quality label

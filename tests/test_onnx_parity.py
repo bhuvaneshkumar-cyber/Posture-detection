@@ -1,4 +1,4 @@
-﻿"""
+"""
 tests/test_onnx_parity.py
 =========================
 Standalone ONNX parity tests for GA-PQNet.
@@ -40,7 +40,7 @@ from poseguard.biomechanics.feature_extractor import BiomechanicalFeatureExtract
 from poseguard.data_conversion.skeleton_mapper import get_adjacency_matrix
 from poseguard.deployment.export_onnx import export_gapqnet_onnx
 from poseguard.models.gapqnet import GAPQNet, build_node_features
-from tests._fixtures import make_standing_pose
+from ._fixtures import make_standing_pose
 
 NUM_KP = 17
 NODE_FEATURE_DIM = 7

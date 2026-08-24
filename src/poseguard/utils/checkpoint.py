@@ -245,3 +245,9 @@ class EarlyStopping:
                 return True
 
         return False
+
+    def reset(self) -> None:
+        """Reset early stopping state."""
+        self.counter = 0
+        self.best_score = None
+        self.should_stop = False

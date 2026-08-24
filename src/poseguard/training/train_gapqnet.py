@@ -167,8 +167,8 @@ def _infer_labels(path: str, metadata: Optional[dict] = None) -> Tuple[int, Opti
 
 
 def _seed_worker(worker_id: int) -> None:
-    """Seed Python and NumPy in each DataLoader worker."""
-    worker_seed = torch.initial_seed() % (2**32)
+    """Seed Python, NumPy, and PyTorch in each DataLoader worker."""
+    worker_seed = (torch.initial_seed() + worker_id) % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
 
@@ -461,7 +461,10 @@ def train_gapqnet(
     ema = ModelEMA(model, decay=config.ema_decay) if config.ema_decay > 0 else None
 
     # Mixed precision
-    scaler = torch.amp.GradScaler("cuda") if config.mixed_precision else None
+    if config.mixed_precision and torch.cuda.is_available():
+        scaler = torch.cuda.amp.GradScaler()
+    else:
+        scaler = None
 
     # Early stopping
     early_stopper = EarlyStopping(
@@ -502,7 +505,7 @@ def train_gapqnet(
 
             # Forward pass (with mixed precision)
             if scaler is not None:
-                with torch.amp.autocast("cuda"):
+                with torch.cuda.amp.autocast():
                     predictions = model(node_feats, adj, exercise_ids)
                     losses = criterion(
                         predictions,

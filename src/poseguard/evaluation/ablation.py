@@ -1,4 +1,4 @@
-﻿"""
+"""
 poseguard.evaluation.ablation
 =============================
 Ablation study framework for evaluating components of PoseGuard.
