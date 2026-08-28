@@ -26,15 +26,13 @@ pose_estimator:
   num_keypoints: 17
   device: "cuda:0"
   half: true
-  checkpoint: ""
+  checkpoint: "checkpoints/rtmpose-m_simcc-coco_pt-aic-coco_420e-256x192-d8dd5ca4_20230127.pth"
 
 temporal_filter:
   enabled: true
   min_cutoff: 1.0
   beta: 0.007
   d_cutoff: 1.0
-
-
 
 gapqnet:
   num_keypoints: 17
