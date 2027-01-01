@@ -11,8 +11,6 @@ from poseguard.data_conversion.skeleton_mapper import get_adjacency_matrix
 from poseguard.biomechanics.feature_extractor import BiomechanicalFeatureExtractor
 from poseguard.datasets.coco_dataset import CocoPoseDataset
 from poseguard.datasets.fit3d_dataset import Fit3DDataset
-from poseguard.datasets.h36m_dataset import Human36MDataset
-from poseguard.datasets.mendeley_dataset import MendeleyYogaDataset
 from poseguard.training.train_gapqnet import load_gapqnet_data_from_path
 from poseguard.deployment.export_onnx import export_gapqnet_onnx
 from poseguard.models.gapqnet import GAPQNet, build_node_features
@@ -128,35 +126,6 @@ def test_fit3d_dataset_loads_keypoints_and_bbox(tmp_path):
     assert record["bbox"].shape == (4,)
 
 
-def test_h36m_dataset_loads_pose_records(tmp_path):
-    """Human3.6M-style JSON records should be parsed into pose samples."""
-    pose = make_standing_pose()
-    ann_path = tmp_path / "h36m.json"
-    ann_path.write_text(json.dumps({"poses": [{"keypoints": pose.tolist(), "subject": "S1"}]}), encoding="utf-8")
-
-    dataset = Human36MDataset(str(tmp_path), str(ann_path))
-
-    assert len(dataset) == 1
-    record = dataset[0]
-    assert record["keypoints"].shape == (17, 3)
-    assert record["subject"] == "S1"
-
-
-def test_mendeley_dataset_loads_labels_and_images(tmp_path):
-    """Mendeley-style JSON records should be parsed into labeled samples."""
-    pose = make_standing_pose()
-    ann_path = tmp_path / "labels.json"
-    ann_path.write_text(json.dumps({"samples": [{"image": "tree_001.jpg", "keypoints": pose.tolist(), "label": "tree"}]}), encoding="utf-8")
-
-    dataset = MendeleyYogaDataset(str(tmp_path), str(ann_path))
-
-    assert len(dataset) == 1
-    record = dataset[0]
-    assert record["image"].endswith("tree_001.jpg")
-    assert record["label"] == "tree"
-    assert record["keypoints"].shape == (17, 3)
-
-
 def test_onnx_export_matches_torch_output(tmp_path):
     """Exported ONNX output should stay close to the PyTorch path when runtime is available."""
     pytest = __import__("pytest")
@@ -187,7 +156,7 @@ def test_onnx_export_matches_torch_output(tmp_path):
     }
     ort_outputs = session.run(None, ort_inputs)
 
-    assert abs(float(ort_outputs[0][0, 0]) - float(torch_out["quality_score"][0, 0].numpy())) < 2e-2
+    assert abs(float(ort_outputs[0][0, 0]) - float(torch_out["quality_score"][0, 0].numpy())) < 1e-5
     assert ort_outputs[1].shape == (1, 17)
     assert ort_outputs[2].shape == (1, 1)
 

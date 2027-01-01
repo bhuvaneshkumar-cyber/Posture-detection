@@ -68,8 +68,6 @@ class RTMPoseEstimator:
         Inference backend: 'mmpose' or 'onnx'.
     device : str
         Inference device.
-    input_size : tuple of int
-        (width, height) of the model input.
     num_keypoints : int
         Number of keypoints to predict (default: 17 for COCO).
     conf_threshold : float
@@ -82,13 +80,12 @@ class RTMPoseEstimator:
         checkpoint_path: str = "",
         backend: str = "onnx",
         device: str = "cuda:0",
-        input_size: Tuple[int, int] = (256, 192),
         num_keypoints: int = 17,
         conf_threshold: float = 0.3,
     ) -> None:
         self.backend = backend
         self.device = device
-        self.input_size = input_size  # (W, H)
+        self.input_size = (192, 256)  # (W, H); RTMPose "256x192" is H x W
         self.num_keypoints = num_keypoints
         self.conf_threshold = conf_threshold
         self.model = None
@@ -120,6 +117,10 @@ class RTMPoseEstimator:
             self._ort_session = ort.InferenceSession(
                 checkpoint_path, providers=providers
             )
+            # Trust the model over any config: NCHW, so shape is (_, 3, H, W).
+            in_h, in_w = self._ort_session.get_inputs()[0].shape[2:]
+            if isinstance(in_h, int) and isinstance(in_w, int):
+                self.input_size = (in_w, in_h)
 
         else:
             raise ValueError(f"Unsupported backend: {backend}")
@@ -195,31 +196,25 @@ class RTMPoseEstimator:
           simcc_x: (1, 17, W*simcc_split_ratio)
           simcc_y: (1, 17, H*simcc_split_ratio)
 
-        The predicted coordinate is the argmax of the softmax.
+        Preprocessing mirrors MMPose's top-down pipeline (1.25x padded box,
+        aspect-preserving affine crop, RGB); RTMPose was trained on exactly
+        that, and accuracy drops if any of it is skipped.
         """
         h_img, w_img = frame.shape[:2]
 
-        # Crop to bounding box
-        if bbox is not None:
-            x1, y1, x2, y2 = bbox
-            x1 = max(0, x1)
-            y1 = max(0, y1)
-            x2 = min(w_img, x2)
-            y2 = min(h_img, y2)
-            crop = frame[y1:y2, x1:x2]
-        else:
-            x1, y1 = 0, 0
-            x2, y2 = w_img, h_img
-            crop = frame
-
-        crop_h, crop_w = crop.shape[:2]
-        if crop_h == 0 or crop_w == 0:
+        x1, y1, x2, y2 = bbox if bbox is not None else (0, 0, w_img, h_img)
+        if x2 <= x1 or y2 <= y1:
             return np.zeros((self.num_keypoints, 3), dtype=np.float32)
 
-        # Preprocess: resize, normalise, transpose to NCHW
         inp_w, inp_h = self.input_size
-        resized = cv2.resize(crop, (inp_w, inp_h))
-        blob = resized.astype(np.float32) / 255.0
+        scale = min(inp_w / (1.25 * (x2 - x1)), inp_h / (1.25 * (y2 - y1)))
+        offset = np.array([
+            inp_w / 2 - scale * (x1 + x2) / 2,
+            inp_h / 2 - scale * (y1 + y2) / 2,
+        ])
+        warp = np.array([[scale, 0, offset[0]], [0, scale, offset[1]]])
+        crop = cv2.warpAffine(frame, warp, (inp_w, inp_h))
+        blob = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         # ImageNet normalisation
         mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -231,11 +226,15 @@ class RTMPoseEstimator:
         outputs = self._ort_session.run(None, {input_name: blob})
 
         # Decode SimCC outputs
-        if len(outputs) == 2:
+        if len(outputs) == 2 and len(outputs[0].shape) == 3 and outputs[0].shape[-1] == 2:
+            # MMPose exported ONNX with post-processing (keypoints, scores)
+            # outputs[0]: (1, K, 2), outputs[1]: (1, K) or (1, K, 1)
+            kpts = outputs[0][0]
+            scores = outputs[1][0].flatten()
+            keypoints = np.column_stack([kpts, scores])
+        elif len(outputs) == 2:
             simcc_x, simcc_y = outputs  # (1, 17, Lx), (1, 17, Ly)
-            keypoints = self._decode_simcc(
-                simcc_x[0], simcc_y[0], inp_w, inp_h
-            )
+            keypoints = self._decode_simcc(simcc_x[0], simcc_y[0])
         elif len(outputs) == 1 and outputs[0].shape[-1] == 3:
             # Direct keypoint output (x, y, conf)
             keypoints = outputs[0][0]  # (17, 3)
@@ -245,10 +244,7 @@ class RTMPoseEstimator:
             return np.zeros((self.num_keypoints, 3), dtype=np.float32)
 
         # Map coordinates back to original frame
-        scale_x = crop_w / inp_w
-        scale_y = crop_h / inp_h
-        keypoints[:, 0] = keypoints[:, 0] * scale_x + x1
-        keypoints[:, 1] = keypoints[:, 1] * scale_y + y1
+        keypoints[:, :2] = (keypoints[:, :2] - offset) / scale
 
         return keypoints.astype(np.float32)
 
@@ -256,52 +252,22 @@ class RTMPoseEstimator:
     def _decode_simcc(
         simcc_x: np.ndarray,
         simcc_y: np.ndarray,
-        input_w: int,
-        input_h: int,
         simcc_split_ratio: float = 2.0,
     ) -> np.ndarray:
         """
-        Decode SimCC logits to keypoint coordinates.
+        Decode SimCC outputs, (17, Lx) and (17, Ly), to (17, 3) keypoints.
 
-        SimCC represents each coordinate as a 1-D classification over
-        a discretised axis.  The predicted coordinate is:
-            coord = argmax(softmax(logits)) / split_ratio
-
-        Parameters
-        ----------
-        simcc_x : (17, Lx) logits for X axis.
-        simcc_y : (17, Ly) logits for Y axis.
-
-        Returns
-        -------
-        np.ndarray
-            Shape (17, 3) — [x, y, confidence].
+        Coordinate = argmax / split_ratio. Confidence is the raw peak value
+        (the weaker axis), as in MMPose. Do not softmax it: the target is a
+        Gaussian several bins wide, so a softmax peak stays far below the 0.3
+        threshold used downstream even for a perfectly localised joint.
         """
-        num_kps = simcc_x.shape[0]
-        keypoints = np.zeros((num_kps, 3), dtype=np.float32)
-
-        for k in range(num_kps):
-            # Softmax for confidence
-            x_logits = simcc_x[k]
-            y_logits = simcc_y[k]
-
-            x_exp = np.exp(x_logits - x_logits.max())
-            x_probs = x_exp / x_exp.sum()
-            y_exp = np.exp(y_logits - y_logits.max())
-            y_probs = y_exp / y_exp.sum()
-
-            x_idx = np.argmax(x_probs)
-            y_idx = np.argmax(y_probs)
-
-            # Confidence = geometric mean of max probs
-            conf = np.sqrt(x_probs[x_idx] * y_probs[y_idx])
-
-            # Convert from SimCC bin index to pixel coordinate
-            keypoints[k, 0] = x_idx / simcc_split_ratio
-            keypoints[k, 1] = y_idx / simcc_split_ratio
-            keypoints[k, 2] = conf
-
-        return keypoints
+        conf = np.minimum(simcc_x.max(axis=1), simcc_y.max(axis=1))
+        return np.column_stack([
+            simcc_x.argmax(axis=1) / simcc_split_ratio,
+            simcc_y.argmax(axis=1) / simcc_split_ratio,
+            np.clip(conf, 0.0, 1.0),
+        ]).astype(np.float32)
 
     def warmup(self) -> None:
         """Warm up the model with a dummy input."""

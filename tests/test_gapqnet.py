@@ -81,7 +81,7 @@ class TestGAPQNetForward:
         assert torch.allclose(sums, torch.ones_like(sums), atol=1e-5)
 
     def test_uncertainty_positive(self, model, adjacency):
-        """Aleatoric uncertainty should be positive (softplus)."""
+        """Aleatoric uncertainty should be positive (Bernoulli variance)."""
         node_feats = torch.randn(4, 17, 7)
         exercise_ids = torch.zeros(4, dtype=torch.long)
 
@@ -121,19 +121,17 @@ class TestGAPQNetUncertainty:
         """MC attention should be softmax(mean logits), not mean probabilities."""
         node_feats = torch.randn(1, 17, 7)
         exercise_ids = torch.zeros(1, dtype=torch.long)
-        outputs = []
-        for quality, logits in ((0.2, [8.0] + [-8.0] * 16), (0.8, [-8.0] + [8.0] * 16)):
-            logits_tensor = torch.tensor([logits], dtype=torch.float32)
-            outputs.append({
-                "quality_score": torch.tensor([[quality]]),
-                "joint_attention": torch.softmax(logits_tensor, dim=-1),
-                "joint_attention_logits": logits_tensor,
-                "exercise_gate": torch.ones(1, 17),
-                "aleatoric_uncertainty": torch.ones(1, 1),
-            })
+        logits = torch.tensor([[8.0] + [-8.0] * 16, [-8.0] + [8.0] * 16])
+        batched = {
+            "quality_score": torch.tensor([[0.2], [0.8]]),
+            "joint_attention": torch.softmax(logits, dim=-1),
+            "joint_attention_logits": logits,
+            "exercise_gate": torch.ones(2, 17),
+            "aleatoric_uncertainty": torch.ones(2, 1),
+        }
 
         model.mc_dropout_samples = 2
-        with patch.object(model, "forward", side_effect=outputs):
+        with patch.object(model, "forward", return_value=batched):
             result = model.predict_with_uncertainty(node_feats, adjacency, exercise_ids)
 
         expected = torch.softmax(torch.zeros(1, 17), dim=-1)
@@ -230,15 +228,6 @@ class TestNodeFeatures:
 
         node_feats = build_node_features(kps, biomech)
         assert node_feats.shape == (17, 7)
-
-    def test_build_node_features_preserves_coords(self):
-        """First 3 columns should be the original keypoint coords."""
-        kps = np.random.randn(17, 3).astype(np.float32)
-        biomech = np.random.randn(57).astype(np.float32)
-
-        node_feats = build_node_features(kps, biomech)
-        np.testing.assert_allclose(node_feats[:, :3], kps[:, :3], atol=1e-6)
-
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

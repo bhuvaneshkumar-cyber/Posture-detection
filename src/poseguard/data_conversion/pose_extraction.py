@@ -30,13 +30,18 @@ Usage (see the notebook cell below for the full wiring):
 
 Notes
 -----
-- If no person is detected in a frame, the returned callable returns an
-  all-zero-confidence (17, 3) array rather than None or raising, because
-  convert_mendeley_yoga's inner loop checks ``kps.shape == (17, 3)`` and
-  otherwise falls back to "no keypoints" bookkeeping (stats["no_detection"]
-  is tracked separately by the caller based on the resulting num_kps==0
-  case) — returning zeros keeps that path working without needing to
-  modify convert_mendeley.py itself.
+- The callable never raises and never returns None: detection or pose
+  failures yield an all-zero-confidence (17, 3) array, because
+  convert_mendeley_yoga's inner loop checks ``np.shape(kps) == (17, 3)``
+  and otherwise falls back to "no keypoints" bookkeeping.
+- Detection is optional. For a curated single-person dataset like Mendeley
+  Yoga (256x256 images already framed on one person), YOLO mostly
+  re-derives a box that is nearly the whole image, so it costs a model
+  load and inference per image for little gain — and a detector miss
+  (common on inverted asanas) would otherwise discard the sample outright.
+  Hence ``use_detector=False`` to skip it entirely, and
+  ``fallback_full_frame=True`` (the default) to fall back to the full frame
+  rather than losing the image when detection fails.
 - This does NOT fine-tune RTMPose on yoga poses. It runs the existing
   COCO-pretrained RTMPose-m checkpoint as a pseudo-labeller, same as the
   module docstring in convert_mendeley.py describes ("pretrained
@@ -67,6 +72,8 @@ def make_pose_extractor(
     rtmpose_checkpoint: str = "",
     rtmpose_config: str = "",
     device: str = "cuda:0",
+    use_detector: bool = True,
+    fallback_full_frame: bool = True,
 ) -> Callable[[np.ndarray], np.ndarray]:
     """
     Build a ``pose_extractor(image) -> (17, 3)`` callable for
@@ -88,15 +95,29 @@ def make_pose_extractor(
         MMPose config path (only needed for backend="mmpose").
     device : str
         Inference device, e.g. "cuda:0" or "cpu".
+    use_detector : bool
+        Run YOLO person detection to find the crop box. Set False for
+        datasets that are already tight single-person crops (the Mendeley
+        yoga images are 256x256 and framed on one person) -- the whole
+        image is then handed straight to RTMPose, which skips a model load
+        and roughly halves conversion time.
+    fallback_full_frame : bool
+        When the detector finds no person, still run RTMPose on the full
+        frame instead of giving up on the image. On curated single-person
+        datasets a detector miss is far more likely than a genuinely
+        empty image -- YOLO is trained on upright people and misses
+        inverted asanas such as Sarvangasana -- and dropping those samples
+        silently biases the training set against exactly the poses the
+        model most needs to learn.
 
     Returns
     -------
     callable
         A function taking a BGR np.ndarray image and returning a
         (17, 3) [x, y, confidence] keypoint array. Returns an
-        all-zero-confidence array (not None) when no person is detected,
-        so the caller's shape check still passes and the sample is
-        recorded as "no usable keypoints" rather than raising.
+        all-zero-confidence array (not None) when no keypoints could be
+        produced, so the caller's shape check still passes and the sample
+        is recorded as "no usable keypoints" rather than raising.
     """
     if not rtmpose_checkpoint:
         raise ValueError(
@@ -104,12 +125,16 @@ def make_pose_extractor(
             "weights (.onnx for backend='onnx', .pth for backend='mmpose')."
         )
 
-    logger.info("Loading PersonDetector (%s) on %s", detector_weights, device)
-    detector = PersonDetector(
-        model_name=detector_weights,
-        conf_threshold=detector_conf,
-        device=device,
-    )
+    detector = None
+    if use_detector:
+        logger.info("Loading PersonDetector (%s) on %s", detector_weights, device)
+        detector = PersonDetector(
+            model_name=detector_weights,
+            conf_threshold=detector_conf,
+            device=device,
+        )
+    else:
+        logger.info("Detector disabled -- RTMPose will run on the full frame.")
 
     logger.info("Loading RTMPoseEstimator (%s backend) on %s", rtmpose_backend, device)
     pose_estimator = RTMPoseEstimator(
@@ -119,15 +144,43 @@ def make_pose_extractor(
         device=device,
     )
 
-    stats = {"frames": 0, "no_person": 0}
+    # _extract swallows per-image errors, so a model that cannot run at all must
+    # fail here rather than turn the whole dataset into empty keypoints.
+    pose_estimator.warmup()
+
+    stats = {"frames": 0, "no_person": 0, "full_frame_fallback": 0, "errors": 0}
 
     def _extract(image: np.ndarray) -> np.ndarray:
         stats["frames"] += 1
-        bbox = detector.detect_single(image)
-        if bbox is None:
-            stats["no_person"] += 1
+        if image is None or getattr(image, "size", 0) == 0:
+            stats["errors"] += 1
             return _EMPTY_KEYPOINTS.copy()
-        return pose_estimator.estimate(image, bbox)
+
+        h, w = image.shape[:2]
+        full_frame_bbox = (0, 0, w, h)
+
+        bbox = full_frame_bbox
+        if detector is not None:
+            try:
+                detected = detector.detect_single(image)
+            except Exception as e:
+                logger.warning("Person detection failed: %s", e)
+                detected = None
+
+            if detected is None:
+                stats["no_person"] += 1
+                if not fallback_full_frame:
+                    return _EMPTY_KEYPOINTS.copy()
+                stats["full_frame_fallback"] += 1
+            else:
+                bbox = detected
+
+        try:
+            return pose_estimator.estimate(image, bbox)
+        except Exception as e:
+            logger.warning("Pose estimation failed: %s", e)
+            stats["errors"] += 1
+            return _EMPTY_KEYPOINTS.copy()
 
     _extract.stats = stats  # exposed so callers can log a summary afterwards
     return _extract

@@ -21,6 +21,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from ..data_conversion.skeleton_mapper import get_adjacency_matrix
 from ..utils.config import GAPQNetConfig
 
 logger = logging.getLogger(__name__)
@@ -67,12 +68,13 @@ def export_gapqnet_onnx(
 
     # Create dummy inputs
     dummy_node_feats = torch.randn(1, num_keypoints, node_feature_dim, device=device)
-    dummy_adj = torch.ones(num_keypoints, num_keypoints, device=device)
     dummy_exercise = torch.zeros(1, dtype=torch.long, device=device)
 
-    # Use a static adjacency tensor for export compatibility with current
-    # PyTorch torch.export-based ONNX tracing.
-    wrapper_adj = dummy_adj.detach().clone()
+    # The skeleton graph is baked into the exported model as a constant, so it
+    # must be the same adjacency the model was trained with.
+    wrapper_adj = torch.from_numpy(
+        get_adjacency_matrix(num_keypoints=num_keypoints)
+    ).float().to(device)
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
@@ -103,6 +105,17 @@ def export_gapqnet_onnx(
     _torch_version = (int(_match.group(1)), int(_match.group(2))) if _match else (2, 0)
     _use_dynamo = _torch_version >= (2, 6)
 
+    if _use_dynamo:
+        try:
+            import onnxscript  # noqa: F401
+        except ImportError:
+            logger.warning(
+                "torch>=2.6 detected but 'onnxscript' is not installed "
+                "(required for the dynamo ONNX exporter) -- falling back "
+                "to the legacy TorchScript-based exporter."
+            )
+            _use_dynamo = False
+
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -128,6 +141,9 @@ def export_gapqnet_onnx(
                 opset_version=opset_version,
                 do_constant_folding=True,
                 dynamo=True,
+                # Progress output contains emoji, which crashes the export on
+                # Windows consoles that are not UTF-8.
+                verbose=False,
             )
         else:
             # PyTorch < 2.6: use the legacy TorchScript-based exporter

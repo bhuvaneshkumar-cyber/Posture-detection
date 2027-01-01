@@ -14,10 +14,10 @@ Limb symmetry index (LSI):
     S = 1 − |L_left − L_right| / max(L_left, L_right)
 
 Hip alignment angle:
-    α_hip = arctan2(y_R.hip − y_L.hip, x_R.hip − x_L.hip)
+    α_hip = arctan2(y_R.hip − y_L.hip, |x_R.hip − x_L.hip|)
 
 Shoulder alignment angle:
-    α_shoulder = arctan2(y_R.shoulder − y_L.shoulder, x_R.shoulder − x_L.shoulder)
+    α_shoulder = arctan2(y_R.shoulder − y_L.shoulder, |x_R.shoulder − x_L.shoulder|)
 
 References
 ----------
@@ -112,7 +112,9 @@ def compute_hip_alignment(
     l_hip = keypoints[11, :2]
     r_hip = keypoints[12, :2]
 
-    dx = r_hip[0] - l_hip[0]
+    # |dx|: left/right order in the image flips with the camera side, and a
+    # person facing the camera must not read as tilted by 180 degrees.
+    dx = abs(r_hip[0] - l_hip[0])
     # In image coords, y increases downwards. When right hip is physically higher
     # (smaller y), dy = l_hip[1] - r_hip[1] > 0, producing a positive tilt angle.
     dy = l_hip[1] - r_hip[1]
@@ -140,7 +142,7 @@ def compute_shoulder_alignment(
     l_shoulder = keypoints[5, :2]
     r_shoulder = keypoints[6, :2]
 
-    dx = r_shoulder[0] - l_shoulder[0]
+    dx = abs(r_shoulder[0] - l_shoulder[0])
     # In image coords, y increases downwards. When right shoulder is physically higher
     # (smaller y), dy = l_shoulder[1] - r_shoulder[1] > 0, producing a positive tilt angle.
     dy = l_shoulder[1] - r_shoulder[1]

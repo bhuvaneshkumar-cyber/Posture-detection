@@ -30,7 +30,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from ..biomechanics.angles import compute_all_joint_angles, ANGLE_NAMES
-from ..data_conversion.skeleton_mapper import COCO_KEYPOINT_NAMES
+from ..biomechanics.symmetry import compute_hip_alignment, compute_shoulder_alignment
 
 
 # ── Correction Template Bank ───────────────────────────────────────
@@ -202,10 +202,6 @@ ALIGNMENT_TEMPLATES = {
         "positive": "Your shoulders are uneven — lower your right shoulder by {delta:.0f}°",
         "negative": "Your shoulders are uneven — lower your left shoulder by {delta:.0f}°",
     },
-    "spine": {
-        "forward": "You're leaning forward — straighten your spine by {delta:.0f}°",
-        "backward": "You're leaning backward — bring your torso forward by {delta:.0f}°",
-    },
 }
 
 
@@ -247,7 +243,7 @@ class FeedbackEngine:
     max_issues : int
         Maximum number of correction items to report per frame.
     alignment_tolerance : float
-        Maximum acceptable hip/shoulder tilt in degrees.
+        Maximum hip/shoulder tilt, in degrees, relative to the reference.
     """
 
     def __init__(
@@ -319,6 +315,10 @@ class FeedbackEngine:
 
         issues: List[FeedbackItem] = []
 
+        # Attention is a softmax over 17 joints (mean 0.06), so rank relative
+        # to the most-attended joint; raw weights rarely clear the threshold.
+        relative_attention = attention_weights / max(float(np.max(attention_weights)), 1e-8)
+
         for angle_name in ANGLE_NAMES[:8]:  # Skip special angles
             curr = current_angles.get(angle_name, float("nan"))
             ref = reference_angles.get(angle_name, float("nan"))
@@ -336,7 +336,7 @@ class FeedbackEngine:
             vertex_idx = self._angle_to_vertex.get(angle_name, -1)
             if vertex_idx < 0:
                 continue
-            attn = float(attention_weights[vertex_idx])
+            attn = float(relative_attention[vertex_idx])
 
             # Compute severity = attention × normalised deviation
             severity = attn * min(abs_delta / 45.0, 1.0)
@@ -368,7 +368,9 @@ class FeedbackEngine:
         feedback.issues = issues[:self.max_issues]
 
         # Check alignment
-        feedback.alignment_issues = self._check_alignment(current_keypoints)
+        feedback.alignment_issues = self._check_alignment(
+            current_keypoints, reference_keypoints
+        )
 
         # Generate summary
         feedback.overall_summary = self._generate_summary(feedback)
@@ -402,28 +404,25 @@ class FeedbackEngine:
         # Fallback to first template
         return templates[0].template.format(angle_delta=abs_delta)
 
-    def _check_alignment(self, keypoints: np.ndarray) -> List[str]:
-        """Check hip and shoulder alignment."""
-        from ..biomechanics.symmetry import (
-            compute_hip_alignment,
-            compute_shoulder_alignment,
-        )
-        from ..biomechanics.angles import _compute_spinal_inclination
+    def _check_alignment(
+        self, keypoints: np.ndarray, reference: np.ndarray
+    ) -> List[str]:
+        """Check hip and shoulder tilt against the reference pose.
 
+        Relative, not absolute: in reclining or side-bending poses the correct
+        hip line is not horizontal.
+        """
         issues: List[str] = []
-
-        hip_align = compute_hip_alignment(keypoints)
-        if not np.isnan(hip_align) and abs(hip_align) > self.alignment_tolerance:
-            direction = "positive" if hip_align > 0 else "negative"
-            template = ALIGNMENT_TEMPLATES["hip"][direction]
-            issues.append(template.format(delta=abs(hip_align)))
-
-        shoulder_align = compute_shoulder_alignment(keypoints)
-        if not np.isnan(shoulder_align) and abs(shoulder_align) > self.alignment_tolerance:
-            direction = "positive" if shoulder_align > 0 else "negative"
-            template = ALIGNMENT_TEMPLATES["shoulder"][direction]
-            issues.append(template.format(delta=abs(shoulder_align)))
-
+        for part, tilt in (
+            ("hip", compute_hip_alignment),
+            ("shoulder", compute_shoulder_alignment),
+        ):
+            delta = tilt(keypoints) - tilt(reference)
+            if abs(delta) > self.alignment_tolerance:  # False for NaN
+                direction = "positive" if delta > 0 else "negative"
+                issues.append(
+                    ALIGNMENT_TEMPLATES[part][direction].format(delta=abs(delta))
+                )
         return issues
 
     def _generate_summary(self, feedback: PostureFeedback) -> str:

@@ -31,6 +31,10 @@ class ModelEMA:
     Maintains a shadow copy of parameters that is updated each step:
         shadow = decay * shadow + (1 - decay) * param
 
+    ``decay`` is ramped up over the first updates. Without the ramp, 0.9998
+    needs thousands of steps to forget the random initialisation, and every
+    early validation scores a nearly untrained model.
+
     References
     ----------
     Polyak & Juditsky, "Acceleration of Stochastic Approximation," 1992.
@@ -38,6 +42,7 @@ class ModelEMA:
 
     def __init__(self, model: nn.Module, decay: float = 0.9998) -> None:
         self.decay = decay
+        self.num_updates = 0
         self.shadow: Dict[str, torch.Tensor] = {}
         self.backup: Dict[str, torch.Tensor] = {}
 
@@ -48,11 +53,11 @@ class ModelEMA:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         """Update shadow parameters with current model parameters."""
+        self.num_updates += 1
+        decay = min(self.decay, (1 + self.num_updates) / (10 + self.num_updates))
         for name, param in model.named_parameters():
             if param.requires_grad and name in self.shadow:
-                self.shadow[name].mul_(self.decay).add_(
-                    param.data, alpha=1.0 - self.decay
-                )
+                self.shadow[name].mul_(decay).add_(param.data, alpha=1.0 - decay)
 
     def apply_shadow(self, model: nn.Module) -> None:
         """Replace model parameters with shadow (for evaluation)."""
@@ -69,11 +74,12 @@ class ModelEMA:
                 param.data.copy_(self.backup[name])
         self.backup = {}
 
-    def state_dict(self) -> Dict[str, torch.Tensor]:
-        return copy.deepcopy(self.shadow)
+    def state_dict(self) -> Dict[str, Any]:
+        return {"shadow": copy.deepcopy(self.shadow), "num_updates": self.num_updates}
 
-    def load_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
-        self.shadow = copy.deepcopy(state_dict)
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        self.shadow = copy.deepcopy(state_dict["shadow"])
+        self.num_updates = state_dict["num_updates"]
 
 
 def save_checkpoint(

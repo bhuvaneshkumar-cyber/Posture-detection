@@ -7,7 +7,7 @@ Supports:
   - Mixed-precision training (AMP)
   - EMA (Exponential Moving Average)
   - Gradient accumulation
-  - Learning rate warmup + cosine annealing
+  - Cosine learning-rate annealing
   - Early stopping
   - TensorBoard logging
   - Checkpoint save/resume
@@ -61,11 +61,13 @@ class PostureQualityDataset(Dataset):
         exercise_ids: np.ndarray,     # (N,)
         quality_scores: np.ndarray,   # (N,)
         adjacency: np.ndarray,        # (17, 17)
+        groups: Optional[List[str]] = None,  # (N,) source clip/folder of each sample
     ) -> None:
         self.node_features = torch.from_numpy(node_features).float()
         self.exercise_ids = torch.from_numpy(exercise_ids).long()
         self.quality_scores = torch.from_numpy(quality_scores).float().unsqueeze(-1)
         self.adjacency = torch.from_numpy(adjacency).float()
+        self.groups = list(groups) if groups is not None else [""] * len(self)
 
     def __len__(self) -> int:
         return self.node_features.shape[0]
@@ -181,9 +183,19 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
     json_files = []
     if os.path.isdir(path):
         for root, _, files in os.walk(path):
+            names = set(files)
             for file in files:
-                if file.endswith('.json'):
-                    json_files.append(os.path.join(root, file))
+                if not file.endswith('.json'):
+                    continue
+                # A converted Mendeley directory holds three JSON files
+                # describing the same images. Loading all of them would add
+                # every sample twice (once unlabeled) and let duplicates
+                # straddle the train/val split, leaking val into train.
+                if file == "quality_labels.json":
+                    continue  # label sidecar, merged in below
+                if file == "annotations.json" and "annotations_with_quality.json" in names:
+                    continue  # superseded by the merged file
+                json_files.append(os.path.join(root, file))
     else:
         json_files = [path]
         
@@ -193,6 +205,7 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
     node_features_list = []
     exercise_ids_list = []
     quality_scores_list = []
+    groups_list = []
     num_unlabeled_skipped = 0
     
     for ann_path in json_files:
@@ -215,7 +228,10 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
                 kps_flat = ann.get("keypoints", [])
                 if len(kps_flat) != 51: continue
                 
-                kps = np.array(kps_flat).reshape(17, 3)
+                # COCO's third column is a visibility flag (0/1/2), not the
+                # [0, 1] confidence the model sees at inference.
+                kps = np.array(kps_flat, dtype=np.float32).reshape(17, 3)
+                kps[:, 2] = ann.get("keypoint_scores", kps[:, 2] > 0)
                 extractor = BiomechanicalFeatureExtractor()
                 biomech_feats = extractor.extract(kps, img_w, img_h)
                 node_feats = build_node_features(kps, biomech_feats)
@@ -235,7 +251,8 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
                 node_features_list.append(node_feats)
                 exercise_ids_list.append(ex_id)
                 quality_scores_list.append(quality)
-                
+                groups_list.append(os.path.dirname(img_info.get("file_name", "")) or ann_path)
+
         # 2. Generic / Fit3D / Mendeley Formats
         else:
             frames = []
@@ -299,6 +316,7 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
                 node_features_list.append(node_feats)
                 exercise_ids_list.append(ex_id)
                 quality_scores_list.append(quality)
+                groups_list.append(ann_path)
 
     if num_unlabeled_skipped:
         logger.warning(
@@ -310,13 +328,17 @@ def load_gapqnet_data_from_path(path: str, adjacency: np.ndarray) -> PostureQual
         )
 
     if not node_features_list:
-        raise ValueError(f"No valid annotations found in {path}")
+        raise ValueError(
+            f"No valid annotations found in {path}: every sample lacked either "
+            "detected keypoints or a quality label."
+        )
         
     return PostureQualityDataset(
         node_features=np.stack(node_features_list).astype(np.float32),
         exercise_ids=np.array(exercise_ids_list, dtype=np.int64),
         quality_scores=np.array(quality_scores_list, dtype=np.float32),
-        adjacency=adjacency
+        adjacency=adjacency,
+        groups=groups_list,
     )
 
 
@@ -326,16 +348,13 @@ def split_train_val(
     seed: int = 42,
 ) -> Tuple[PostureQualityDataset, PostureQualityDataset]:
     """
-    Split one PostureQualityDataset into disjoint train/val subsets by a
-    seeded, shuffled sample index.
+    Split into disjoint train/val subsets, holding out one contiguous block of
+    each source clip/folder (``dataset.groups``).
 
-    This exists because the Colab notebook used to build `train_ds` and
-    `val_ds` from the *same* annotation path (`val_ann_path =
-    train_ann_path`), meaning validation was silently just re-measuring
-    training performance with zero held-out signal. Loading everything
-    once via `load_gapqnet_data_from_path` and splitting *here*, at the
-    sample level, guarantees the two sets never overlap regardless of how
-    many source files were merged in.
+    Neighbouring Mendeley images are near-identical frames of the same person,
+    so a shuffled per-image split puts copies of the training frames in
+    validation and reports a flattering score. ``seed`` picks where the block
+    sits in each group.
     """
     n = len(dataset)
     if n < 2:
@@ -344,13 +363,21 @@ def split_train_val(
             "train/val split."
         )
 
+    members: Dict[str, List[int]] = {}
+    for i, group in enumerate(dataset.groups):
+        members.setdefault(group, []).append(i)
+
     rng = np.random.RandomState(seed)
-    shuffled = rng.permutation(n)
-    n_val = max(1, int(round(n * val_fraction)))
-    if n_val >= n:
-        n_val = n - 1  # always leave at least 1 training sample
-    val_idx = shuffled[:n_val]
-    train_idx = shuffled[n_val:]
+    is_val = np.zeros(n, dtype=bool)
+    for idx in members.values():
+        n_val = int(round(len(idx) * val_fraction))
+        start = rng.randint(len(idx) - n_val + 1)
+        is_val[idx[start:start + n_val]] = True
+    if not is_val.any():  # every group is tiny
+        is_val[-1] = True
+    if is_val.all():
+        is_val[0] = False
+    val_idx, train_idx = np.flatnonzero(is_val), np.flatnonzero(~is_val)
 
     node_features = dataset.node_features.numpy()
     exercise_ids = dataset.exercise_ids.numpy()
@@ -364,6 +391,7 @@ def split_train_val(
             exercise_ids=exercise_ids[idx].copy(),
             quality_scores=quality_scores[idx].copy(),
             adjacency=adjacency.copy(),
+            groups=[dataset.groups[i] for i in idx],
         )
 
     train_subset = _subset(train_idx)
@@ -400,8 +428,21 @@ def train_gapqnet(
     Returns
     -------
     dict
-        Final metrics: best_quality_loss, best_epoch, etc.
+        Final metrics: best_quality_loss, val_accuracy, final_epoch.
+        ``model`` itself is left holding the best validated weights.
     """
+    num_exercises = model.exercise_attention.exercise_embedding.num_embeddings
+    max_exercise = int(max(ds.exercise_ids.max() for ds in (train_dataset, val_dataset)))
+    if max_exercise >= num_exercises:
+        raise ValueError(
+            f"Dataset contains exercise_id={max_exercise} but the model was "
+            f"built with num_exercises={num_exercises}."
+        )
+
+    # Fit once. Fine-tuning must keep the statistics its weights were trained on.
+    if torch.equal(model.feature_std, torch.ones_like(model.feature_std)):
+        model.fit_normalizer(train_dataset.node_features)
+
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
 
@@ -417,7 +458,6 @@ def train_gapqnet(
         shuffle=True,
         num_workers=config.num_workers,
         pin_memory=config.pin_memory,
-        drop_last=True,
         worker_init_fn=_seed_worker,
         generator=loader_generator,
     )
@@ -439,19 +479,9 @@ def train_gapqnet(
         betas=tuple(config.optimizer.betas),
     )
 
-    # Scheduler with warmup
-    # T_max is taken from config.scheduler.T_max; if it exceeds the run
-    # length the cosine cycle will plateau before training ends, so we warn.
-    if config.scheduler.T_max > config.epochs:
-        logger.warning(
-            "scheduler.T_max=%d > training.epochs=%d; cosine cycle "
-            "will plateau before training ends.",
-            config.scheduler.T_max, config.epochs,
-        )
+    # Cosine annealing over exactly this run.
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=config.scheduler.T_max,
-        eta_min=config.scheduler.eta_min,
+        optimizer, T_max=config.epochs, eta_min=config.scheduler.eta_min,
     )
 
     # Loss
@@ -461,10 +491,8 @@ def train_gapqnet(
     ema = ModelEMA(model, decay=config.ema_decay) if config.ema_decay > 0 else None
 
     # Mixed precision
-    if config.mixed_precision and torch.cuda.is_available():
-        scaler = torch.cuda.amp.GradScaler()
-    else:
-        scaler = None
+    use_amp = config.mixed_precision and torch.cuda.is_available()
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     # Early stopping
     early_stopper = EarlyStopping(
@@ -503,74 +531,71 @@ def train_gapqnet(
             exercise_ids = batch["exercise_id"].to(device)
             quality_targets = batch["quality_score"].to(device)
 
-            # Forward pass (with mixed precision)
-            if scaler is not None:
-                with torch.cuda.amp.autocast():
-                    predictions = model(node_feats, adj, exercise_ids)
-                    losses = criterion(
-                        predictions,
-                        {"quality_score": quality_targets},
-                    )
-                    loss = losses["total_loss"] / config.gradient_accumulation_steps
-
-                scaler.scale(loss).backward()
-
-                if (batch_idx + 1) % config.gradient_accumulation_steps == 0:
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad()
-                    if ema is not None:
-                        ema.update(model)
-            else:
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 predictions = model(node_feats, adj, exercise_ids)
-                losses = criterion(
-                    predictions,
-                    {"quality_score": quality_targets},
-                )
+                losses = criterion(predictions, {"quality_score": quality_targets})
                 loss = losses["total_loss"] / config.gradient_accumulation_steps
-                loss.backward()
+            scaler.scale(loss).backward()
 
-                if (batch_idx + 1) % config.gradient_accumulation_steps == 0:
-                    optimizer.step()
-                    optimizer.zero_grad()
-                    if ema is not None:
-                        ema.update(model)
+            if (
+                (batch_idx + 1) % config.gradient_accumulation_steps == 0
+                or batch_idx + 1 == len(train_loader)
+            ):
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad()
+                if ema is not None:
+                    ema.update(model)
 
-            epoch_losses.append(float(losses["total_loss"]))
+            epoch_losses.append(losses["total_loss"].detach().item())
             global_step += 1
 
             # Logging
             if batch_idx % config.log_interval == 0:
-                exp_logger.log_scalar("train/loss", float(losses["total_loss"]), global_step)
-                exp_logger.log_scalar("train/quality_loss", float(losses["quality_loss"]), global_step)
+                exp_logger.log_scalar("train/loss", losses["total_loss"].detach().item(), global_step)
+                exp_logger.log_scalar("train/quality_loss", losses["quality_loss"].detach().item(), global_step)
                 exp_logger.log_scalar("train/lr", optimizer.param_groups[0]["lr"], global_step)
 
         # Scheduler step
         scheduler.step()
 
         # ── Validation ──────────────────────────────────────────
-        if (epoch + 1) % config.eval_interval == 0:
+        # The last epoch always validates, not just every eval_interval-th
+        # one: otherwise a run shorter than eval_interval (or one whose
+        # epoch count is not a multiple of it) never validates, best.pth is
+        # never written, and the Stage 2 fine-tune step fails on its
+        # "checkpoint not found" assertion.
+        is_last_epoch = (epoch + 1) == config.epochs
+        if (epoch + 1) % config.eval_interval == 0 or is_last_epoch:
             val_metrics = _validate_gapqnet(model, val_loader, criterion, adj, device, ema)
 
             exp_logger.info(
-                "Epoch %d/%d | Train Loss: %.4f | Val Loss: %.4f | Val Q-Loss: %.4f",
+                "Epoch %d/%d | Train Loss: %.4f | Val Q-Loss: %.4f | Val Acc: %.3f",
                 epoch + 1, config.epochs,
                 np.mean(epoch_losses),
-                val_metrics["total_loss"],
                 val_metrics["quality_loss"],
+                val_metrics["accuracy"],
             )
 
             exp_logger.log_scalar("val/loss", val_metrics["total_loss"], epoch)
             exp_logger.log_scalar("val/quality_loss", val_metrics["quality_loss"], epoch)
+            exp_logger.log_scalar("val/accuracy", val_metrics["accuracy"], epoch)
 
             # Check for best model
             if val_metrics["quality_loss"] < best_metric:
                 best_metric = val_metrics["quality_loss"]
+                # Validation ran on the EMA weights, so those are what
+                # model_state_dict must hold for best.pth to be that model.
+                if ema is not None:
+                    ema.apply_shadow(model)
                 save_checkpoint(
                     os.path.join(ckpt_dir, "best.pth"),
                     model, optimizer, scheduler, ema,
                     epoch=epoch, best_metric=best_metric,
+                    extra={"val_accuracy": val_metrics["accuracy"]},
                 )
+                if ema is not None:
+                    ema.restore(model)
 
             # Early stopping
             if early_stopper(val_metrics["quality_loss"]):
@@ -594,8 +619,13 @@ def train_gapqnet(
 
     exp_logger.close()
 
+    # Hand back the validated weights, not whatever the last step left behind.
+    best_path = os.path.join(ckpt_dir, "best.pth")
+    best = load_checkpoint(best_path, model) if os.path.isfile(best_path) else {}
+
     return {
         "best_quality_loss": best_metric,
+        "val_accuracy": best.get("extra", {}).get("val_accuracy", float("nan")),
         "final_epoch": epoch + 1,
     }
 
@@ -613,8 +643,10 @@ def _validate_gapqnet(
         ema.apply_shadow(model)
 
     model.eval()
-    total_losses = {"total_loss": 0.0, "quality_loss": 0.0, "entropy_loss": 0.0}
-    n_batches = 0
+    total_losses = {
+        "total_loss": 0.0, "quality_loss": 0.0, "entropy_loss": 0.0, "accuracy": 0.0,
+    }
+    n_samples = 0
 
     with torch.no_grad():
         for batch in val_loader:
@@ -625,11 +657,16 @@ def _validate_gapqnet(
             predictions = model(node_feats, adj, exercise_ids)
             losses = criterion(predictions, {"quality_score": quality_targets})
 
+            losses["accuracy"] = (
+                (predictions["quality_score"] >= 0.5) == (quality_targets >= 0.5)
+            ).float().mean()
+
+            # Weight by batch size: the last batch is usually smaller.
             for k in total_losses:
-                total_losses[k] += float(losses[k])
-            n_batches += 1
+                total_losses[k] += float(losses[k]) * len(node_feats)
+            n_samples += len(node_feats)
 
     if ema is not None:
         ema.restore(model)
 
-    return {k: v / max(n_batches, 1) for k, v in total_losses.items()}
+    return {k: v / max(n_samples, 1) for k, v in total_losses.items()}

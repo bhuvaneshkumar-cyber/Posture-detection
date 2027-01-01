@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import logging
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -47,6 +48,114 @@ YOGA_ASANAS = [
 
 ASANA_TO_ID: Dict[str, int] = {name: idx for idx, name in enumerate(YOGA_ASANAS)}
 
+# Folder-name tokens that mark a correct vs incorrect execution of an asana.
+# Matched as substrings so "Tadasana Right Step", "Right_Steps", "right" and
+# "Correct Postures" all resolve the same way.
+CORRECT_TOKENS = ("right", "correct", "good", "proper")
+INCORRECT_TOKENS = ("wrong", "incorrect", "bad", "improper")
+
+# "Anantasana_Right_Step" and "anantasana right step" must compare equal.
+_NORMALISE_RE = re.compile(r"[\s_\-]+")
+
+
+def _normalise(name: str) -> str:
+    """Lowercase a folder name and strip spaces/underscores/hyphens."""
+    return _NORMALISE_RE.sub("", name).lower()
+
+
+_ASANA_LOOKUP: Dict[str, int] = {_normalise(n): i for i, n in enumerate(YOGA_ASANAS)}
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def quality_from_name(name: str) -> Optional[bool]:
+    """
+    Infer correct (True) / incorrect (False) / unknown (None) from a folder
+    name, by substring token match rather than exact equality.
+
+    Incorrect tokens are checked first: "Wrong Step" folders in some Mendeley
+    mirrors are nested under a parent whose name also contains the asana's
+    "right" spelling, and a false "correct" label is the more damaging error
+    (it teaches the model that a bad posture is a good one).
+    """
+    lowered = name.lower()
+    if any(token in lowered for token in INCORRECT_TOKENS):
+        return False
+    if any(token in lowered for token in CORRECT_TOKENS):
+        return True
+    return None
+
+
+def find_asana_root(dataset_root: str, max_depth: int = 5) -> Optional[Path]:
+    """
+    Locate the directory whose children are the per-asana folders, without
+    assuming any fixed dataset layout.
+
+    Real Mendeley mirrors differ in how deeply the asanas are buried --
+    ``<root>/<asana>/<asana Right Step>``,
+    ``<root>/images/<asana>/<asana Wrong Step>``,
+    ``<root>/Yoga Postures Dataset/Images/<asana>/Right Steps`` all occur.
+    Rather than hardcoding one of them (which silently yields an empty
+    dataset when the layout differs), breadth-first search for the first
+    directory that has at least one child containing a right/wrong-style
+    subfolder, and treat that directory as the asana root.
+
+    Returns
+    -------
+    Path or None
+        The asana root, or None if no matching layout was found within
+        ``max_depth`` levels.
+    """
+    root = Path(dataset_root)
+    if not root.is_dir():
+        return None
+
+    def subdirs(directory: Path) -> List[Path]:
+        try:
+            return sorted(d for d in directory.iterdir() if d.is_dir())
+        except OSError as e:
+            logger.debug("Cannot list %s: %s", directory, e)
+            return []
+
+    def has_quality_child(directory: Path) -> bool:
+        return any(quality_from_name(d.name) is not None for d in subdirs(directory))
+
+    frontier = [root]
+    for _ in range(max_depth):
+        if not frontier:
+            break
+        next_frontier: List[Path] = []
+        for candidate in frontier:
+            children = subdirs(candidate)
+            if any(has_quality_child(child) for child in children):
+                return candidate
+            next_frontier.extend(children)
+        frontier = next_frontier
+
+    return None
+
+
+def resolve_asana_id(folder_name: str, dynamic_ids: Dict[str, int]) -> int:
+    """
+    Map an asana folder name to a stable exercise id.
+
+    Known asanas keep their canonical ``YOGA_ASANAS`` index so ids stay
+    comparable across runs and datasets. Anything unrecognised gets the next
+    free id instead of being dropped -- an unexpected folder name should cost
+    its canonical id, not its whole set of images.
+    """
+    key = _normalise(folder_name)
+    if key in _ASANA_LOOKUP:
+        return _ASANA_LOOKUP[key]
+    if key not in dynamic_ids:
+        dynamic_ids[key] = len(YOGA_ASANAS) + len(dynamic_ids)
+        logger.warning(
+            "Unrecognised asana folder %r -- assigning exercise_id=%d. Add it "
+            "to YOGA_ASANAS if it should have a canonical id.",
+            folder_name, dynamic_ids[key],
+        )
+    return dynamic_ids[key]
+
 
 def convert_mendeley_yoga(
     dataset_root: str,
@@ -60,7 +169,10 @@ def convert_mendeley_yoga(
     Parameters
     ----------
     dataset_root : str
-        Root directory of the extracted Mendeley dataset.
+        Root directory of the extracted Mendeley dataset. The per-asana
+        folders are discovered underneath it (see ``find_asana_root``), so
+        pointing at the dataset root, its ``images/`` subfolder, or a
+        differently-named mirror all work.
     output_dir : str
         Output directory for converted data.
     pose_extractor : callable, optional
@@ -98,44 +210,90 @@ def convert_mendeley_yoga(
 
     img_id = 0
     ann_id = 0
-    stats = {"total_images": 0, "correct": 0, "incorrect": 0, "no_detection": 0}
+    stats = {
+        "total_images": 0,
+        "correct": 0,
+        "incorrect": 0,
+        "no_detection": 0,
+        "unlabeled": 0,
+        "errors": 0,
+    }
 
-    # Traverse dataset structure
-    root = Path(dataset_root)
-    for asana_name in YOGA_ASANAS:
-        asana_dir = root / asana_name
-        if not asana_dir.exists():
-            # Try alternative naming
-            for d in root.iterdir():
-                if asana_name.lower() in d.name.lower():
-                    asana_dir = d
-                    break
+    # Traverse dataset structure. The asana root is discovered rather than
+    # assumed, so an extra wrapper directory (e.g. ".../images/") or a
+    # renamed dataset folder does not silently produce an empty conversion.
+    asana_root = find_asana_root(dataset_root)
+    if asana_root is None:
+        raise FileNotFoundError(
+            f"Could not locate any asana folders under {dataset_root!r}. "
+            "Expected a directory whose children are asana folders, each "
+            "holding right/wrong-style subfolders (e.g. "
+            "'<root>/images/Tadasana/Tadasana Right Step'). Check the path "
+            "and that the dataset is fully extracted."
+        )
+    logger.info("Discovered asana root: %s", asana_root)
+    stats["asana_root"] = str(asana_root)
 
-        if not asana_dir.exists():
-            logger.warning("Asana directory not found: %s", asana_name)
-            continue
+    dynamic_ids: Dict[str, int] = {}
+    asana_dirs = sorted(d for d in asana_root.iterdir() if d.is_dir())
 
-        # Process Right Steps and Wrong Steps
-        for quality_label in ["Right Steps", "Wrong Steps", "Right_Steps", "Wrong_Steps",
-                              "right_steps", "wrong_steps", "Right", "Wrong"]:
-            quality_dir = asana_dir / quality_label
-            if not quality_dir.exists():
+    for asana_dir in asana_dirs:
+        asana_name = asana_dir.name
+        exercise_id = resolve_asana_id(asana_name, dynamic_ids)
+
+        # Walk the whole asana subtree: the right/wrong marker may sit on the
+        # immediate child ("Tadasana Right Step") or further down, and some
+        # mirrors add an extra level in between.
+        for current_dir, _, filenames in os.walk(asana_dir):
+            current = Path(current_dir)
+            # Frame order (2 before 10): split_train_val holds out a contiguous
+            # block per folder and relies on neighbours being adjacent.
+            image_files = sorted(
+                (
+                    current / f for f in filenames
+                    if os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS
+                ),
+                key=lambda p: [
+                    (0, int(part), "") if part.isdecimal() else (1, 0, part)
+                    for part in re.split(r"(\d+)", p.name)
+                ],
+            )
+            if not image_files:
                 continue
 
-            is_correct = "right" in quality_label.lower()
+            # Infer the label from the path *below* the asana folder, so the
+            # asana's own name can never be mistaken for a quality token.
+            rel_parts = current.relative_to(asana_dir).parts
+            is_correct: Optional[bool] = None
+            for part in rel_parts:
+                verdict = quality_from_name(part)
+                if verdict is not None:
+                    is_correct = verdict
+                    break
 
-            # Find all images recursively
-            image_files = []
-            for ext in ["*.jpg", "*.jpeg", "*.png", "*.bmp"]:
-                image_files.extend(quality_dir.rglob(ext))
+            if is_correct is None:
+                logger.warning(
+                    "No right/wrong marker in %s -- %d image(s) skipped "
+                    "(cannot label posture quality).",
+                    current, len(image_files),
+                )
+                stats["unlabeled"] += len(image_files)
+                continue
 
             for img_path in tqdm(
-                sorted(image_files),
-                desc=f"{asana_name}/{quality_label}",
+                image_files,
+                desc=f"{asana_name}/{'/'.join(rel_parts) or '.'}",
                 leave=False,
             ):
-                img = cv2.imread(str(img_path))
+                try:
+                    img = cv2.imread(str(img_path))
+                except Exception as e:  # unreadable/corrupt file
+                    logger.warning("Failed to read %s: %s", img_path, e)
+                    stats["errors"] += 1
+                    continue
                 if img is None:
+                    logger.debug("cv2 could not decode %s -- skipping.", img_path)
+                    stats["errors"] += 1
                     continue
 
                 h, w = img.shape[:2]
@@ -143,54 +301,62 @@ def convert_mendeley_yoga(
                 stats["total_images"] += 1
 
                 # Image record
-                rel_path = img_path.relative_to(root)
+                rel_path = img_path.relative_to(asana_root)
                 images_list.append({
                     "id": img_id,
-                    "file_name": str(rel_path),
+                    "file_name": rel_path.as_posix(),
                     "width": w,
                     "height": h,
                 })
 
                 # Extract keypoints
                 keypoints_flat = [0] * 51  # Default: no keypoints
+                scores = [0.0] * 17
                 num_kps = 0
                 bbox = [0, 0, w, h]
 
                 if extract_keypoints and pose_extractor is not None:
                     try:
                         kps = pose_extractor(img)  # (17, 3)
-                        if kps is not None and kps.shape == (17, 3):
-                            keypoints_flat = []
-                            num_kps = 0
-                            for k in range(17):
-                                x, y, v = float(kps[k, 0]), float(kps[k, 1]), int(kps[k, 2] > 0.3) + 1
-                                if kps[k, 2] < 0.1:
-                                    v = 0
-                                keypoints_flat.extend([x, y, v])
-                                if v > 0:
-                                    num_kps += 1
-
-                            # Compute tight bbox from keypoints
-                            visible = kps[kps[:, 2] > 0.3]
-                            if len(visible) > 0:
-                                x_min = float(visible[:, 0].min())
-                                y_min = float(visible[:, 1].min())
-                                x_max = float(visible[:, 0].max())
-                                y_max = float(visible[:, 1].max())
-                                pad = max(x_max - x_min, y_max - y_min) * 0.1
-                                bbox = [
-                                    max(0, x_min - pad),
-                                    max(0, y_min - pad),
-                                    min(w, x_max - x_min + 2 * pad),
-                                    min(h, y_max - y_min + 2 * pad),
-                                ]
                     except Exception as e:
-                        logger.debug("Keypoint extraction failed for %s: %s", img_path, e)
-                        stats["no_detection"] += 1
-                        continue
+                        # Record the sample with zero keypoints instead of
+                        # bailing out: an early `continue` here would leave
+                        # the image record above without its annotation,
+                        # desynchronising images[] from annotations[] and
+                        # corrupting the COCO file.
+                        logger.warning("Keypoint extraction failed for %s: %s", img_path, e)
+                        kps = None
+
+                    if kps is not None and np.shape(kps) == (17, 3):
+                        kps = np.asarray(kps, dtype=np.float32)
+                        keypoints_flat = []
+                        scores = kps[:, 2].tolist()
+                        for k in range(17):
+                            conf = float(kps[k, 2])
+                            visibility = 0 if conf < 0.1 else int(conf > 0.3) + 1
+                            keypoints_flat.extend([float(kps[k, 0]), float(kps[k, 1]), visibility])
+                            if visibility > 0:
+                                num_kps += 1
+
+                        # Compute tight bbox from keypoints
+                        visible = kps[kps[:, 2] > 0.3]
+                        if len(visible) > 0:
+                            x_min = float(visible[:, 0].min())
+                            y_min = float(visible[:, 1].min())
+                            x_max = float(visible[:, 0].max())
+                            y_max = float(visible[:, 1].max())
+                            pad = max(x_max - x_min, y_max - y_min) * 0.1
+                            bbox = [
+                                max(0, x_min - pad),
+                                max(0, y_min - pad),
+                                min(w, x_max - x_min + 2 * pad),
+                                min(h, y_max - y_min + 2 * pad),
+                            ]
 
                 if num_kps == 0 and extract_keypoints:
                     stats["no_detection"] += 1
+
+                quality_score = 1.0 if is_correct else 0.0
 
                 ann_id += 1
                 annotations_list.append({
@@ -198,27 +364,39 @@ def convert_mendeley_yoga(
                     "image_id": img_id,
                     "category_id": 1,
                     "keypoints": keypoints_flat,
+                    # COCO visibility flags lose the confidence the model is
+                    # fed at inference, so keep the real values alongside.
+                    "keypoint_scores": scores,
                     "num_keypoints": num_kps,
                     "bbox": bbox,
                     "area": bbox[2] * bbox[3],
                     "iscrowd": 0,
-                    "exercise_id": ASANA_TO_ID[asana_name],
-                    "quality_score": 1.0 if is_correct else 0.0,
+                    "exercise_id": exercise_id,
+                    "exercise_name": asana_name,
+                    "quality_score": quality_score,
                 })
 
                 # Quality label
                 quality_labels.append({
                     "image_id": img_id,
                     "asana": asana_name,
-                    "asana_id": ASANA_TO_ID[asana_name],
+                    "asana_id": exercise_id,
                     "is_correct": is_correct,
-                    "quality_score": 1.0 if is_correct else 0.0,
+                    "quality_score": quality_score,
                 })
 
                 if is_correct:
                     stats["correct"] += 1
                 else:
                     stats["incorrect"] += 1
+
+    if pose_extractor is not None and stats["total_images"] and (
+        stats["no_detection"] == stats["total_images"]
+    ):
+        raise RuntimeError(
+            f"No keypoints were extracted from any of the {stats['total_images']} "
+            "images, so the pose extractor is misconfigured. Nothing was written."
+        )
 
     # Save COCO JSON
     coco_data = {

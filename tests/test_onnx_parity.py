@@ -9,7 +9,7 @@ to the PyTorch forward pass.
 Tests
 -----
 - Quality score parity
-- Joint attention output shape
+- Joint attention parity
 - Uncertainty output shape and non-negativity
 - Batched forward parity (batch=4)
 - Determinism: two ORT runs give identical results
@@ -19,10 +19,9 @@ installed.
 
 Tolerance note
 --------------
-torch.onnx.export with dynamo=True + do_constant_folding=True reorders ops
-and fuses constants, producing ~7-12ms float32 arithmetic drift vs PyTorch
-eager. ABS_TOL=2e-2 is the empirically calibrated tolerance for this export
-path on CPU. For sub-1e-4 parity, use fp64 weights or TensorRT fp16 mode.
+Exporter drift is ~1e-7. An earlier version of this file accepted 2e-2, which
+hid that the export was using a fully connected graph instead of the skeleton.
+Do not loosen ABS_TOL to make a failure go away.
 """
 
 from __future__ import annotations
@@ -49,8 +48,7 @@ NUM_HEADS = 2
 NUM_GAT_LAYERS = 1
 NUM_EXERCISES = 3
 EXERCISE_EMBED_DIM = 8
-# Float32 ONNX parity tolerance (calibrated against dynamo export on CPU).
-ABS_TOL = 2e-2
+ABS_TOL = 1e-5
 
 
 @pytest.fixture(scope="module")
@@ -110,13 +108,18 @@ def test_quality_score_parity(model, onnx_session, sample_inputs):
     )
 
 
-def test_joint_attention_output_shape(onnx_session, sample_inputs):
-    """ONNX joint attention output must be shape (1, 17)."""
-    node_tensor, _adj, ex_ids = sample_inputs
+def test_joint_attention_parity(model, onnx_session, sample_inputs):
+    """ONNX joint attention must be (1, 17) and match PyTorch."""
+    node_tensor, adj, ex_ids = sample_inputs
     ort_inputs = {"node_features": node_tensor.numpy(), "exercise_ids": ex_ids.numpy()}
     ort_out = onnx_session.run(None, ort_inputs)
     assert ort_out[1].shape == (1, NUM_KP), (
         f"Attention shape mismatch: expected (1, {NUM_KP}), got {ort_out[1].shape}"
+    )
+    with torch.no_grad():
+        torch_out = model(node_tensor, adj, ex_ids)
+    np.testing.assert_allclose(
+        ort_out[1], torch_out["joint_attention"].numpy(), atol=ABS_TOL
     )
 
 

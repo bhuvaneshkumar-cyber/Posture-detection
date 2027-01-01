@@ -34,8 +34,10 @@ jobs:
           python -m pip install --upgrade pip
           # Install CPU-only torch to keep CI fast and small
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          # Install the package in editable mode (skips mmpose/deploy extras)
-          pip install -e ".[dev]"
+          # Install the package in editable mode (skips GPU-only mmpose extras;
+          # deploy extra is needed since tests/test_onnx_parity.py and
+          # tests/test_training_data.py exercise the ONNX export path)
+          pip install -e ".[dev,deploy]"
 
       - name: Verify critical imports
         run: |

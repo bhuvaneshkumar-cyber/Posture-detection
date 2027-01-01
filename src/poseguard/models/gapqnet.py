@@ -8,16 +8,15 @@ PRIMARY NOVEL CONTRIBUTION
 GA-PQNet operates on the skeleton graph to produce:
   1. A continuous posture quality score q ∈ [0, 1].
   2. Per-joint attention weights α ∈ ℝ^17 for explainability.
-  3. Uncertainty estimate σ via aleatoric + epistemic estimation.
+  3. Uncertainty estimate combining aleatoric + epistemic variance.
 
 Architecture
 ------------
   Skeleton Graph (17 nodes, biomech-enriched features)
-    → GAT Layer 1 (4-head, 64 dim)
+    → GAT Layer 1 (4-head, 128 dim)
     → GAT Layer 2 (4-head, 128 dim)
     → Exercise-Conditioned Attention
-    → Reference Pose Comparison
-    → Multi-Task Head: quality + attention + uncertainty
+    → Attention-weighted readout: quality + per-joint attention
 
 Design Philosophy
 -----------------
@@ -30,7 +29,7 @@ Why a GNN instead of an MLP?
     matter for each exercise type.
 
 Why uncertainty estimation?
-  - Aleatoric: captures inherent noise in keypoint detection.
+  - Aleatoric: ambiguity in the label, p(1 − p) of the predicted score.
   - Epistemic: captures model uncertainty (MC Dropout).
   - Critical for safety: uncertain predictions trigger fallback
     to manual review rather than false confidence.
@@ -123,11 +122,10 @@ class GraphAttentionLayer(nn.Module):
         # Linear transformation
         Wh = self.W(x)  # (B, N, F_out)
 
-        # Compute attention coefficients
-        # For each pair (i, j), concat [Wh_i || Wh_j]
-        Wh_i = Wh.unsqueeze(2).expand(-1, -1, N, -1)  # (B, N, N, F_out)
-        Wh_j = Wh.unsqueeze(1).expand(-1, N, -1, -1)  # (B, N, N, F_out)
-        e = self.a(torch.cat([Wh_i, Wh_j], dim=-1)).squeeze(-1)  # (B, N, N)
+        # a^T [Wh_i || Wh_j] splits into a_i^T Wh_i + a_j^T Wh_j, which avoids
+        # materialising every (i, j) feature pair.
+        a_i, a_j = self.a.weight.chunk(2, dim=1)  # (1, F_out) each
+        e = Wh @ a_i.T + (Wh @ a_j.T).transpose(1, 2)  # (B, N, N)
         e = self.leaky_relu(e)
 
         # Mask non-adjacent pairs with large negative value
@@ -327,6 +325,11 @@ class GAPQNet(nn.Module):
         self.num_keypoints = num_keypoints
         self.mc_dropout_samples = mc_dropout_samples
 
+        # Per-joint, per-feature input statistics (see fit_normalizer). Buffers,
+        # so they travel with checkpoints and the ONNX export.
+        self.register_buffer("feature_mean", torch.zeros(num_keypoints, node_feature_dim))
+        self.register_buffer("feature_std", torch.ones(num_keypoints, node_feature_dim))
+
         # Node feature projection
         self.input_proj = nn.Sequential(
             nn.Linear(node_feature_dim, hidden_dim),
@@ -373,7 +376,6 @@ class GAPQNet(nn.Module):
             nn.ELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim // 2, 1),
-            nn.Sigmoid(),
         )
 
         # Per-joint attention head (for explainability)
@@ -381,14 +383,18 @@ class GAPQNet(nn.Module):
             nn.Linear(gat_out_dim, 1),
         )
 
-        # Uncertainty head (aleatoric)
-        self.uncertainty_head = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.ELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim // 2, 1),
-            nn.Softplus(),  # Ensure positive variance
-        )
+    @torch.no_grad()
+    def fit_normalizer(self, node_features: torch.Tensor) -> None:
+        """
+        Set the input statistics from training data, shape (N, 17, F).
+
+        Not optional in practice: a fault moves a joint by a few percent of
+        the body box, which is invisible next to the between-joint offsets.
+        Without this the network does not get past chance.
+        """
+        self.feature_mean.copy_(node_features.mean(dim=0))
+        # Floor keeps near-constant features from amplifying noise.
+        self.feature_std.copy_(node_features.std(dim=0, unbiased=False).clamp(min=0.02))
 
     def forward(
         self,
@@ -412,6 +418,7 @@ class GAPQNet(nn.Module):
         -------
         dict with keys:
             'quality_score' : (B, 1) — posture quality ∈ [0, 1]
+            'quality_logit' : (B, 1) — the same before the sigmoid
             'joint_attention' : (B, 17) — per-joint importance
             'aleatoric_uncertainty' : (B, 1) — data uncertainty
             'gat_attention' : (B, H, N, N) — raw GAT attention
@@ -419,8 +426,11 @@ class GAPQNet(nn.Module):
         """
         B = node_features.shape[0]
 
+        # Standardise; the clamp bounds poses unlike anything in training.
+        x = ((node_features - self.feature_mean) / self.feature_std).clamp(-5.0, 5.0)
+
         # Project input features
-        x = self.input_proj(node_features)  # (B, 17, hidden_dim)
+        x = self.input_proj(x)  # (B, 17, hidden_dim)
 
         # GAT layers
         gat_attention = None
@@ -443,11 +453,15 @@ class GAPQNet(nn.Module):
         graph_repr = self.readout(graph_repr)  # (B, hidden_dim)
 
         # Multi-task heads
-        quality_score = self.quality_head(graph_repr)  # (B, 1)
-        aleatoric_unc = self.uncertainty_head(graph_repr)  # (B, 1)
+        quality_logit = self.quality_head(graph_repr)  # (B, 1)
+        quality_score = torch.sigmoid(quality_logit)
+        # Labels are correct/incorrect, so the score is P(correct) and its
+        # data uncertainty is the Bernoulli variance; no extra head needed.
+        aleatoric_unc = quality_score * (1.0 - quality_score)
 
         return {
             "quality_score": quality_score,
+            "quality_logit": quality_logit,
             "joint_attention": joint_attention,
             "joint_attention_logits": joint_attn_logits,
             "aleatoric_uncertainty": aleatoric_unc,
@@ -480,26 +494,22 @@ class GAPQNet(nn.Module):
         was_training = self.training
         self.train()  # Enable dropout
 
-        quality_samples = []
-        attention_logit_samples = []
-        gate_samples = []
-        aleatoric_samples = []
-
+        # One batch of T copies instead of T calls: dropout masks are drawn per
+        # element, so the samples are just as independent.
+        T, B = self.mc_dropout_samples, node_features.shape[0]
+        if adj.dim() == 3:
+            adj = adj.repeat(T, 1, 1)
         try:
-            for _ in range(self.mc_dropout_samples):
-                out = self.forward(node_features, adj, exercise_ids)
-                quality_samples.append(out["quality_score"])
-                attention_logit_samples.append(out["joint_attention_logits"])
-                gate_samples.append(out["exercise_gate"])
-                aleatoric_samples.append(out["aleatoric_uncertainty"])
+            out = self.forward(
+                node_features.repeat(T, 1, 1), adj, exercise_ids.repeat(T)
+            )
         finally:
             self.train(was_training)  # Restore the caller's mode
 
-        # Stack and compute statistics
-        quality_stack = torch.stack(quality_samples, dim=0)  # (T, B, 1)
-        attention_logit_stack = torch.stack(attention_logit_samples, dim=0)
-        gate_stack = torch.stack(gate_samples, dim=0)
-        aleatoric_stack = torch.stack(aleatoric_samples, dim=0)
+        quality_stack = out["quality_score"].view(T, B, 1)
+        attention_logit_stack = out["joint_attention_logits"].view(T, B, -1)
+        gate_stack = out["exercise_gate"].view(T, B, -1)
+        aleatoric_stack = out["aleatoric_uncertainty"].view(T, B, 1)
 
         mean_quality = quality_stack.mean(dim=0)
         epistemic_var = quality_stack.var(dim=0, unbiased=False)
@@ -522,12 +532,11 @@ class GAPQNetLoss(nn.Module):
     """
     Multi-task loss for GA-PQNet.
 
-    L = L_quality + λ_cls * L_classification + λ_unc * L_uncertainty
+    L = λ_quality * BCE(q, q*) + λ_entropy * (H(attention) − H_target)²
 
-    The quality loss uses heteroscedastic regression (Kendall & Gal 2017):
-        L_quality = (1 / 2σ²) ||q - q*||² + (1/2) log(σ²)
-
-    This automatically balances the quality prediction and uncertainty.
+    BCE rather than a Gaussian likelihood with learned variance: the labels
+    are 0/1, and on those the Gaussian loss is unbounded below (σ² → 0) and
+    overflows in fp16. BCE also accepts soft labels in between.
     """
 
     def __init__(
@@ -558,16 +567,9 @@ class GAPQNetLoss(nn.Module):
         dict with keys:
             'total_loss', 'quality_loss', 'entropy_loss'
         """
-        pred_q = predictions["quality_score"]
-        pred_sigma = predictions["aleatoric_uncertainty"]
-        target_q = targets["quality_score"]
-
-        # Heteroscedastic quality loss
-        precision = 1.0 / (2.0 * pred_sigma.clamp(min=1e-6))
-        quality_loss = (
-            precision * F.mse_loss(pred_q, target_q, reduction="none")
-            + 0.5 * torch.log(pred_sigma.clamp(min=1e-6))
-        ).mean()
+        quality_loss = F.binary_cross_entropy_with_logits(
+            predictions["quality_logit"], targets["quality_score"]
+        )
 
         # Attention entropy regularisation
         # Encourages the model to focus on a few joints (sparse attention)
@@ -598,6 +600,9 @@ class GAPQNetLoss(nn.Module):
 NECK_BIOMECH_IDX = 33
 SPINE_BIOMECH_IDX = 34
 
+# Bone lengths arrive in torso lengths; cap them for foreshortened torsos.
+MAX_BONE_LENGTH = 3.0
+
 # Names of the two "special" angle definitions whose joint_b is a sentinel
 # (see biomechanics.angles.ANGLE_DEFINITIONS). They are not assigned to a
 # single vertex joint.
@@ -608,16 +613,19 @@ def build_node_features(
     keypoints: np.ndarray,
     biomech_features: np.ndarray,
     num_keypoints: int = 17,
+    conf_threshold: float = 0.3,
 ) -> np.ndarray:
     """
     Build per-node feature matrix for GA-PQNet.
 
     Each node (keypoint) gets a 7-dim feature vector:
-      - [0:3]  x, y, confidence
-      - [3]    angle at the vertex joint (NaN-safe; 0 if joint has no angle)
-      - [4]    bone length to the distal joint
-      - [5]    neck_inclination (assigned to the nose, idx 0)
-      - [6]    spinal_inclination (assigned to the left shoulder, idx 5)
+      - [0:2]  x, y relative to the pose's own bounding box, so the score does
+               not depend on where the person stands or how large they appear
+      - [2]    confidence
+      - [3]    angle at the vertex joint / 180 (0 if missing or no angle)
+      - [4]    length of the bone ending at this joint, in torso lengths
+      - [5]    neck_inclination / 180 (assigned to the nose, idx 0)
+      - [6]    spinal_inclination / 180 (assigned to the left shoulder, idx 5)
 
     Parameters
     ----------
@@ -627,14 +635,24 @@ def build_node_features(
         Shape (57,) — full biomechanical feature vector.
     num_keypoints : int
         Number of skeleton nodes.
+    conf_threshold : float
+        Joints below this confidence get zero coordinates.
 
     Returns
     -------
     np.ndarray
         Shape (num_keypoints, 7) — per-node features.
     """
-    # Start with coordinates and confidence
-    node_feats = keypoints[:, :3].copy()  # (17, 3)
+    node_feats = np.zeros((num_keypoints, 3), dtype=np.float32)
+    node_feats[:, 2] = keypoints[:, 2]
+    visible = keypoints[:, 2] >= conf_threshold
+    if visible.any():
+        points = keypoints[visible, :2]
+        low, high = points.min(axis=0), points.max(axis=0)
+        # Box extent rather than torso length: a torso seen end-on shrinks to
+        # nothing and would blow the coordinates up.
+        extent = max(float((high - low).max()), 1e-6)
+        node_feats[visible, :2] = (points - (low + high) / 2) / extent
 
     # ── Standard 3-point angles (8 of 10) ───────────────────────────
     # Assigned to the vertex joint (joint_b) of each definition.
@@ -646,7 +664,7 @@ def build_node_features(
         if ad.name in SPECIAL_ANGLE_NAMES:
             continue
         if 0 <= ad.joint_b < num_keypoints:
-            angle_features[ad.joint_b, 0] = biomech_features[standard_idx]
+            angle_features[ad.joint_b, 0] = biomech_features[standard_idx] / 180.0
         standard_idx += 1
 
     # ── Bone lengths (16) ────────────────────────────────────────────
@@ -655,7 +673,7 @@ def build_node_features(
     bone_features = np.zeros((num_keypoints, 1), dtype=np.float32)
     for idx, bd in enumerate(BONE_DEFINITIONS):
         if 0 <= bd.distal < num_keypoints:
-            bone_features[bd.distal, 0] = biomech_features[10 + idx]
+            bone_features[bd.distal, 0] = min(biomech_features[10 + idx], MAX_BONE_LENGTH)
 
     # ── Special angles (neck, spine) ────────────────────────────────
     # These have sentinel joint indices in ANGLE_DEFINITIONS, so we route
@@ -664,9 +682,9 @@ def build_node_features(
     # mid-shoulder/mid-hip trunk angle.
     special_features = np.zeros((num_keypoints, 2), dtype=np.float32)
     if num_keypoints > 0:
-        special_features[0, 0] = biomech_features[NECK_BIOMECH_IDX]
+        special_features[0, 0] = biomech_features[NECK_BIOMECH_IDX] / 180.0
     if num_keypoints > 5:
-        special_features[5, 1] = biomech_features[SPINE_BIOMECH_IDX]
+        special_features[5, 1] = biomech_features[SPINE_BIOMECH_IDX] / 180.0
 
     # Concatenate: (17, 3+1+1+2) = (17, 7)
     node_feats = np.concatenate(

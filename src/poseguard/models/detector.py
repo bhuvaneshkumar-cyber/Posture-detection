@@ -110,7 +110,7 @@ class PersonDetector:
             iou=self.iou_threshold,
             classes=[self.PERSON_CLASS_ID],
             verbose=False,
-            half=self.half,
+            half=self.half and "cuda" in self.device,
         )
 
         detections: List[dict] = []

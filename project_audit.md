@@ -12,13 +12,13 @@ The implementation plan has **16 sections**. Here is every section mapped to act
 
 | Section | Description | Status | Files |
 |---------|-------------|--------|-------|
-| **§1** Research Survey | Model selection rationale | ✅ Done | [implementation_plan.md](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/implementation_plan.md) |
+| **§1** Research Survey | Model selection rationale | ✅ Done | [implementation_plan.md](implementation_plan.md) |
 | **§2** Architecture Design | Pipeline diagram + module justification | ✅ Done | CLAUDE.md, implementation_plan.md |
 | **§3** Dataset Strategy | COCO/Fit3D/H36M/Mendeley ranking | ✅ Done | Plan only (design doc) |
-| **§4** Data Conversion | Skeleton mapping + conversion scripts | ✅ Done | [skeleton_mapper.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/data_conversion/skeleton_mapper.py), [convert_coco.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/data_conversion/convert_coco.py), [convert_fit3d.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/data_conversion/convert_fit3d.py), [convert_h36m.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/data_conversion/convert_h36m.py), [convert_mendeley.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/data_conversion/convert_mendeley.py) |
-| **§5** Training Strategy | Hyperparams + augmentation design | ✅ Done | [train_gapqnet.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/training/train_gapqnet.py) (578 lines, real impl) |
-| **§6** Pose Estimation | RTMPose-m + SimCC pipeline | ✅ Done | [pose_estimator.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/models/pose_estimator.py) (10KB, mmpose + onnx backends) |
-| **§16** Project Structure | Directory layout, CI, packaging | ✅ Done | [setup.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/setup.py), [requirements.txt](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/requirements.txt), [ci.yml](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/.github/workflows/ci.yml) |
+| **§4** Data Conversion | Skeleton mapping + conversion scripts | ✅ Done | [skeleton_mapper.py](src/poseguard/data_conversion/skeleton_mapper.py), [convert_coco.py](src/poseguard/data_conversion/convert_coco.py), [convert_fit3d.py](src/poseguard/data_conversion/convert_fit3d.py), [convert_h36m.py](src/poseguard/data_conversion/convert_h36m.py), [convert_mendeley.py](src/poseguard/data_conversion/convert_mendeley.py) |
+| **§5** Training Strategy | Hyperparams + augmentation design | ✅ Done | [train_gapqnet.py](src/poseguard/training/train_gapqnet.py) (578 lines, real impl) |
+| **§6** Pose Estimation | RTMPose-m + SimCC pipeline | ✅ Done | [pose_estimator.py](src/poseguard/models/pose_estimator.py) (10KB, mmpose + onnx backends) |
+| **§16** Project Structure | Directory layout, CI, packaging | ✅ Done | [setup.py](setup.py), [requirements.txt](requirements.txt), [ci.yml](.github/workflows/ci.yml) |
 
 ---
 
@@ -26,11 +26,11 @@ The implementation plan has **16 sections**. Here is every section mapped to act
 
 | Section | Description | Status | Files |
 |---------|-------------|--------|-------|
-| **§7** Temporal Modeling | OneEuro filter | ✅ Done | [temporal_filter.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/models/temporal_filter.py) (7.5KB, real impl) |
-| **§8** Biomechanical Analysis | 57-dim feature vector | ✅ Done | [angles.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/biomechanics/angles.py), [bones.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/biomechanics/bones.py), [symmetry.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/biomechanics/symmetry.py), [center_of_mass.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/biomechanics/center_of_mass.py), [feature_extractor.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/biomechanics/feature_extractor.py) |
+| **§7** Temporal Modeling | OneEuro filter | ✅ Done | [temporal_filter.py](src/poseguard/models/temporal_filter.py) (7.5KB, real impl) |
+| **§8** Biomechanical Analysis | 57-dim feature vector | ✅ Done | [angles.py](src/poseguard/biomechanics/angles.py), [bones.py](src/poseguard/biomechanics/bones.py), [symmetry.py](src/poseguard/biomechanics/symmetry.py), [center_of_mass.py](src/poseguard/biomechanics/center_of_mass.py), [feature_extractor.py](src/poseguard/biomechanics/feature_extractor.py) |
 | **§9** Exercise Recognition | CTR-GCN lite (removed by design) | ✅ Done (excised) | Removed per task.md — exercise_id is manual/path-inferred |
-| **§10** GA-PQNet | Graph-attention posture quality network | ✅ Done | [gapqnet.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/models/gapqnet.py) (22KB, 677 lines — full GAT + uncertainty + loss) |
-| **§11** Feedback Engine | Explainable per-joint corrections | ✅ Done | [feedback_engine.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/feedback/feedback_engine.py) (18.7KB) |
+| **§10** GA-PQNet | Graph-attention posture quality network | ✅ Done | [gapqnet.py](src/poseguard/models/gapqnet.py) (22KB, 677 lines — full GAT + uncertainty + loss) |
+| **§11** Feedback Engine | Explainable per-joint corrections | ✅ Done | [feedback_engine.py](src/poseguard/feedback/feedback_engine.py) (18.7KB) |
 
 ---
 
@@ -38,15 +38,15 @@ The implementation plan has **16 sections**. Here is every section mapped to act
 
 | Section | Description | Status | Files |
 |---------|-------------|--------|-------|
-| **§12.1** Metrics | mAP, PCK, MPJPE, angle error, etc. | ✅ Done | [metrics.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/evaluation/metrics.py) (8.9KB) |
-| **§12.2** Ablation studies | 5 study framework | ✅ Done | [ablation.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/evaluation/ablation.py) (11.5KB) |
-| **§12.3** Benchmark | Latency, throughput, ONNX parity | ✅ Done | [benchmark.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/evaluation/benchmark.py) (10.6KB), [test_onnx_parity.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/tests/test_onnx_parity.py) |
-| **§13.1** ONNX export | GA-PQNet → ONNX with dynamic batch | ✅ Done | [export_onnx.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/deployment/export_onnx.py) (5.6KB, real impl) |
-| **§13.2** TensorRT export | ONNX → TRT FP16 | ⚠️ **Stub** | [export_tensorrt.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/deployment/export_tensorrt.py) — writes dummy file |
-| **§13.3** TorchScript export | Model → TorchScript | ⚠️ **Stub** | [export_torchscript.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/deployment/export_torchscript.py) — writes dummy file |
-| **§13.4** Deploy benchmark | Cross-format latency comparison | ⚠️ **Stub** | [benchmark_deploy.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/deployment/benchmark_deploy.py) — uses `time.sleep()` / `random` |
+| **§12.1** Metrics | mAP, PCK, MPJPE, angle error, etc. | ✅ Done | [metrics.py](src/poseguard/evaluation/metrics.py) (8.9KB) |
+| **§12.2** Ablation studies | 5 study framework | ✅ Done | [ablation.py](src/poseguard/evaluation/ablation.py) (11.5KB) |
+| **§12.3** Benchmark | Latency, throughput, ONNX parity | ✅ Done | [benchmark.py](src/poseguard/evaluation/benchmark.py) (10.6KB), [test_onnx_parity.py](tests/test_onnx_parity.py) |
+| **§13.1** ONNX export | GA-PQNet → ONNX with dynamic batch | ✅ Done | [export_onnx.py](src/poseguard/deployment/export_onnx.py) (5.6KB, real impl) |
+| **§13.2** TensorRT export | ONNX → TRT FP16 | ⚠️ **Stub** | [export_tensorrt.py](src/poseguard/deployment/export_tensorrt.py) — writes dummy file |
+| **§13.3** TorchScript export | Model → TorchScript | ⚠️ **Stub** | [export_torchscript.py](src/poseguard/deployment/export_torchscript.py) — writes dummy file |
+| **§13.4** Deploy benchmark | Cross-format latency comparison | ⚠️ **Stub** | [benchmark_deploy.py](src/poseguard/deployment/benchmark_deploy.py) — uses `time.sleep()` / `random` |
 | **§14** Research Novelty | Paper framing (design doc) | ✅ Done | Plan only |
-| **§15** Colab Notebook | End-to-end demo | ✅ Done | [PoseGuard_Colab.ipynb](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/PoseGuard_Colab.ipynb) |
+| **§15** Colab Notebook | End-to-end demo | ✅ Done | [PoseGuard_Colab.ipynb](PoseGuard_Colab.ipynb) |
 
 ---
 
@@ -54,8 +54,8 @@ The implementation plan has **16 sections**. Here is every section mapped to act
 
 | File | Status | Why |
 |------|--------|-----|
-| [trainer.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/training/trainer.py) | ⚠️ Stub (`NotImplementedError`) | Redirects to `train_gapqnet.py` — real training is there |
-| [train_pose.py](file:///d:/Bhuvanesh/My_Workspace/Projects/Posture_detection/src/poseguard/training/train_pose.py) | ⚠️ Stub (`NotImplementedError`) | RTMPose uses pretrained MMPose weights — no custom training needed |
+| [trainer.py](src/poseguard/training/trainer.py) | ⚠️ Stub (`NotImplementedError`) | Redirects to `train_gapqnet.py` — real training is there |
+| [train_pose.py](src/poseguard/training/train_pose.py) | ⚠️ Stub (`NotImplementedError`) | RTMPose uses pretrained MMPose weights — no custom training needed |
 
 ---
 

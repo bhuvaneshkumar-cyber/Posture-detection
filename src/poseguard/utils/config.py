@@ -8,7 +8,7 @@ Design Philosophy
 We use a dataclass-based config with YAML override support.  This provides:
   1. Type safety via dataclass annotations.
   2. Reproducibility via deterministic serialisation.
-  3. CLI/YAML override via OmegaConf merge.
+  3. YAML override via a recursive merge.
 """
 
 from __future__ import annotations
@@ -38,11 +38,6 @@ class DetectorConfig:
 class PoseEstimatorConfig:
     """RTMPose-m configuration."""
     model_name: str = "rtmpose-m"
-    backbone: str = "CSPNeXt-m"
-    codec: str = "SimCC"
-    input_size: List[int] = field(default_factory=lambda: [256, 192])
-    simcc_split_ratio: float = 2.0
-    sigma: float = 5.66
     num_keypoints: int = 17
     device: str = "cuda:0"
     half: bool = True
@@ -81,7 +76,6 @@ class GAPQNetConfig:
 
 @dataclass
 class OptimizerConfig:
-    name: str = "AdamW"
     lr: float = 5e-4
     weight_decay: float = 0.05
     betas: List[float] = field(default_factory=lambda: [0.9, 0.999])
@@ -89,11 +83,8 @@ class OptimizerConfig:
 
 @dataclass
 class SchedulerConfig:
-    name: str = "CosineAnnealingLR"
-    T_max: int = 210
+    """Cosine annealing over the whole run."""
     eta_min: float = 1e-6
-    warmup_epochs: int = 5
-    warmup_lr: float = 1e-6
 
 
 @dataclass
@@ -110,7 +101,7 @@ class TrainingConfig:
     num_workers: int = 4
     pin_memory: bool = True
     save_interval: int = 10
-    eval_interval: int = 5
+    eval_interval: int = 1
     log_interval: int = 50
 
 
@@ -129,14 +120,10 @@ class DatasetConfig:
 
 @dataclass
 class DeploymentConfig:
-    format: str = "onnx"  # onnx | tensorrt | torchscript
-    fp16: bool = True
-    dynamic_batch: bool = False
     # LayerNorm is only natively exported from opset 17 (the dynamo ONNX
     # exporter emits LayerNormalization, which has no opset-13 equivalent),
     # so 13 would be silently bumped to 18 -- keep the config in sync.
     opset_version: int = 18
-    trt_workspace_gb: int = 4
 
 
 # ── Master Configuration ────────────────────────────────────────────
