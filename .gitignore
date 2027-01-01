@@ -17,3 +17,6 @@ htmlcov/
 # OS cruft
 .DS_Store
 Thumbs.db
+
+# Datasets (licensed, never commit)
+/data/
